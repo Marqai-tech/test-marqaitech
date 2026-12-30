@@ -1,0 +1,102 @@
+/* ─── Approval Workflows editor (/employees/approval-config) ─────────────────
+   Scoped `awf-` styles for the page root `.awf`. Loaded AFTER emp-styles.css
+   so the few overrides below (list width, selected-item tone) win by
+   specificity, never by editing the shared primitives.
+   Design tokens: page white, accent #16a34a, borders #e2e8f0, text #0f172a /
+   #64748b, radius 8–10, 13–14px type. */
+
+/* Page background white (only while this page is mounted — the dashboard <main> is the page root's parent) */
+main:has(> .awf),.content:has(> .awf){background:#fff}
+
+/* ─── Header ─── */
+.awf .ph h1{font-size:22px}
+
+/* ─── Layout: left list ≈ 220px, editor takes the rest ─── */
+.awf .cfg{grid-template-columns:220px minmax(0,1fr);gap:16px}
+
+/* ─── Left list (reuses .cfg-nav) ─── */
+.awf .cfg-nav{padding:6px;gap:2px}
+.awf .cfg-nav a.awf-item{position:relative;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 10px 10px 12px;border-radius:8px;border-left:3px solid transparent;color:#0f172a;font-weight:700;font-size:13px;line-height:1.25;min-height:44px}
+.awf .cfg-nav a.awf-item .awf-item-n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.awf .cfg-nav a.awf-item small{display:block;margin-top:3px;font-size:11px;font-weight:500;color:#64748b;white-space:nowrap}
+.awf .cfg-nav a.awf-item:hover{background:#f6f8f7}
+.awf .cfg-nav a.awf-item:focus-visible{outline:2px solid #16a34a;outline-offset:-2px}
+/* selected: light green background, green left border + green text (design).
+   HRMS_BUG_596 — the Draft badge itself keeps its grey tone inside the selected row. */
+.awf .cfg-nav a.awf-item.on,
+.awf .cfg-nav a.awf-item.on.draft{background:#f0fdf4;color:#15803d;border-left-color:#16a34a}
+.awf .cfg-nav a.awf-item.on small{color:#15803d;opacity:.9}
+.awf .cfg-nav a.awf-item>span.awf-draft{background:#f3f5f4;color:#64748b;border-color:#e2e8f0;font-size:10px;padding:2px 7px}
+
+/* ─── Editor header: "Active" label + green toggle ─── */
+.awf-active{display:inline-flex;align-items:center;gap:10px;font-size:13px;font-weight:600;color:#0f172a;cursor:pointer;user-select:none;min-height:36px}
+.awf-active .tgl{width:38px;height:22px}
+.awf-active .tgl i{width:18px;height:18px}
+.awf-active .tgl.on i{left:18px}
+.awf-active:focus-visible{outline:2px solid #16a34a;outline-offset:2px;border-radius:6px}
+
+/* ─── Approval Levels flow ─── */
+.awf-flow{display:flex;flex-direction:column;position:relative}
+.awf-cols{display:grid;grid-template-columns:20px 36px minmax(0,1.5fr) minmax(0,1fr) minmax(0,1fr) minmax(0,1.25fr) 28px;gap:10px;align-items:center;padding:0 12px 0 10px;font-size:11px;font-weight:600;color:#64748b}
+
+/* start / end pills — icon centred on the connector line (x = 58px) */
+.awf-node{position:relative;display:inline-flex;align-items:center;align-self:flex-start;gap:8px;margin-left:41px;padding:7px 14px 7px 10px;border-radius:999px;font-size:12.5px;font-weight:600;white-space:nowrap}
+.awf-node.start{background:#f1f5f9;color:#475569;border:1px solid #e2e8f0;margin-top:10px}
+.awf-node.end{background:#16a34a;color:#fff;border:1px solid #16a34a;margin-top:10px}
+.awf-node.end::before{content:'';position:absolute;left:16px;top:-10px;width:2px;height:10px;background:#e2e8f0}
+
+.awf-tier{position:relative;border:1px solid #e2e8f0;border-radius:10px;background:#fff;margin-top:10px}
+.awf-tier::before{content:'';position:absolute;left:57px;top:-10px;width:2px;height:10px;background:#e2e8f0}
+.awf-tier-row{display:grid;grid-template-columns:20px 36px minmax(0,1.5fr) minmax(0,1fr) minmax(0,1fr) minmax(0,1.25fr) 28px;gap:10px;align-items:center;padding:10px 12px 10px 10px}
+.awf-grip{display:inline-flex;align-items:center;justify-content:center;color:#cbd5e1;min-height:34px}
+.awf-lv{display:inline-flex;align-items:center;justify-content:center;height:24px;min-width:36px;padding:0 8px;border-radius:999px;background:#16a34a;color:#fff;font-size:11.5px;font-weight:700;letter-spacing:.01em}
+.awf-c{min-width:0}
+.awf-c .inp{height:34px;font-size:13px}
+.awf-tier-row .btn-ghost{color:#94a3b8;justify-content:center;width:28px;padding:0}
+.awf-tier-row .btn-ghost:hover{color:#dc2626;background:#fef2f2}
+.awf-tier-body{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:14px;border-top:1px solid #e2e8f0;background:#f8fafc;border-radius:0 0 9px 9px}
+/* the Field primitive sets gridColumn inline; the mobile override below uses !important */
+.awf-tier-note{border-radius:8px;padding:10px;display:flex;flex-direction:column;gap:4px;font-size:12px}
+.awf-tier-body > .awf-tier-note{grid-column:span 2}
+
+/* ─── Options ─── */
+.awf .tgl-row{padding:12px 0}
+.awf .tgl-row:focus-visible{outline:2px solid #16a34a;outline-offset:2px;border-radius:6px}
+.awf .tgl-l{font-size:13px}
+.awf .tgl-s{font-size:11.5px}
+.awf-deleg-sub{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap}
+.awf-proxy{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:600;color:#475569;white-space:nowrap;cursor:text}
+.awf-proxy .inp{width:88px;height:30px;text-align:right;font-size:12.5px;padding:0 8px}
+
+/* ─── Footer ─── */
+.awf-mand em{color:#dc2626;font-style:normal;font-weight:700;margin:0 1px}
+.awf .ffoot{flex-wrap:wrap;gap:10px}
+
+/* ─── Test-run modal ─── */
+.awf-sim-sum{font-size:12.5px;color:#0f172a;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px 12px;margin-bottom:16px;line-height:1.55}
+.awf-flow-modal .awf-node{margin-left:13px}
+.awf-flow-modal .awf-node.end::before{left:16px}
+.awf-sim{position:relative;display:flex;align-items:flex-start;gap:12px;padding:10px 12px;border:1px solid #e2e8f0;border-radius:10px;margin-top:10px}
+.awf-sim::before{content:'';position:absolute;left:29px;top:-10px;width:2px;height:10px;background:#e2e8f0}
+.awf-sim .awf-lv{margin-top:1px;flex:none}
+.awf-sim b{display:block;font-size:13px;color:#0f172a}
+.awf-sim .muted{margin-top:2px}
+.awf-sim-opts{margin-top:16px;padding-top:12px;border-top:1px dashed #e2e8f0;font-size:12px;color:#64748b;display:flex;flex-direction:column;gap:4px}
+.awf-sim-opts b{color:#0f172a;font-weight:600}
+
+/* ─── Responsive ─── */
+@media (max-width:900px){
+  .awf .cfg{grid-template-columns:minmax(0,1fr)}
+  .awf .cfg-nav{flex-direction:row;flex-wrap:wrap;gap:4px}
+  .awf .cfg-nav a.awf-item{flex:1 1 200px}
+  .awf-cols{display:none}
+  .awf-tier-row{grid-template-columns:20px 36px minmax(0,1fr) 28px;row-gap:8px}
+  .awf-tier-row .awf-grip{grid-column:1;grid-row:1}
+  .awf-tier-row .awf-lv{grid-column:2;grid-row:1;justify-self:start}
+  .awf-tier-row .awf-c{grid-column:2 / -1}
+  .awf-tier-row .btn-ghost{grid-column:4;grid-row:1}
+}
+@media (max-width:760px){
+  .awf-tier-body{grid-template-columns:minmax(0,1fr)}
+  .awf-tier-body .field,.awf-tier-body > .awf-tier-note{grid-column:span 1 !important}
+}

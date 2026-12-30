@@ -9,7 +9,7 @@
  *   'probation_confirmation'  — probation → confirmed approval chain
  *
  * config JSON shape:
- *   { tiers: [{ approverType, approverUserId?, approverName? }], fieldSensitivity?: {...} }
+ *   { tiers: [{ approverType, approverUserId?, approverName?, slaHours?, onBreach? }], options?: {...}, fieldSensitivity?: {...} }
  */
 import { getAuthInfo } from '@/lib/companyScope';
 
@@ -26,6 +26,10 @@ export interface WorkflowTier {
   alternateApproverReason?: string | null;
   alternateApproverAssignedBy?: string | null;
   alternateApproverAssignedAt?: string | null;
+  /** Approval Workflows editor (approval-config): SLA per level + what happens on breach.
+   *  Persisted with the tier by the workflow-config API; the engine does not act on them yet. */
+  slaHours?: number | null;
+  onBreach?: 'escalate' | 'auto_approve' | 'notify' | null;
 }
 
 export interface ParsedWorkflowConfig {

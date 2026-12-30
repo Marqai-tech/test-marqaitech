@@ -8,9 +8,9 @@
  *   POST /api/employees/workflow-config        — upsert the active config for a type
  *
  * POST body:
- *   { workflowType, name?, description?, tiers: [{ approverType, approverUserId?, approverName? }],
- *     fieldSensitivity?, isActive?,
- *     options?: { skipIfRequester, allowDelegation, notifyEmail, notifyInApp, proxyTimeoutHours } }
+ *   { workflowType, name?, description?, tiers: [{ approverType, approverUserId?, approverName?, slaHours?, onBreach? }],
+ *     fieldSensitivity?, isActive?, appliesTo?, condition?,
+ *     options?: { skipIfRequester, allowDelegation, notifyEmail, notifyInApp, proxyTimeoutHours, parallelApproval } }
  *
  * BUG_525 — the options object is persisted inside the config JSON next to
  * tiers; the approval engine (getActiveWorkflow) reads parsed.options from
@@ -19,12 +19,18 @@
  *   allowDelegation     — ApprovalProxy delegations are honoured while active
  *   notifyEmail / notifyInApp — per-level notifications
  *   proxyTimeoutHours   — escalation window for proxy-routed levels
+ *   parallelApproval    — editor setting (all approvers at a level must approve); persisted, not yet acted on by the engine
+ *
+ * Approval Workflows editor: the per-tier slaHours / onBreach and the Trigger
+ * block (appliesTo / condition) are persisted too — the tier whitelist below
+ * keeps them so they survive the round-trip (the engine ignores them for now).
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { sanitizeMultiLineText } from '@/lib/sanitize';
 import { APPROVER_TYPE_LABELS, WorkflowTier } from '@/lib/approverResolve';
+import { normalizeSlaHours, normalizeBreach } from '@/lib/approval-workflow-form';
 
 // HRMS_BUG_320 — 'promotion' added so a Promotion approval workflow can be
 // SAVED from /employees/approval-config (the settings page dropdown lists it;
@@ -34,9 +40,9 @@ import { APPROVER_TYPE_LABELS, WorkflowTier } from '@/lib/approverResolve';
 const VALID_TYPES = ['update_profile', 'probation_confirmation', 'termination', 'resignation', 'transfer', 'employee_activation', 'promotion'];
 const VALID_APPROVER_TYPES = ['reporting_manager', 'hr_admin', 'hr_head', 'tenant_admin', 'ceo', 'specific_user', 'specific_employee', 'finance'];
 
-/** BUG_525 — mirror of the engine's WorkflowOptions defaults (approvalEngine.ts). */
+/** BUG_525 — mirror of the engine's WorkflowOptions defaults (approvalEngine.ts) + the editor's parallelApproval. */
 function normalizeOptions(raw: unknown): {
-  skipIfRequester: boolean; allowDelegation: boolean; notifyEmail: boolean; notifyInApp: boolean; proxyTimeoutHours: number;
+  skipIfRequester: boolean; allowDelegation: boolean; notifyEmail: boolean; notifyInApp: boolean; proxyTimeoutHours: number; parallelApproval: boolean;
 } {
   const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   return {
@@ -46,6 +52,8 @@ function normalizeOptions(raw: unknown): {
     notifyInApp: o.notifyInApp === undefined ? true : Boolean(o.notifyInApp),
     // decimals allowed (0.25 = 15 minutes) so the escalation window can be tested quickly
     proxyTimeoutHours: Number(o.proxyTimeoutHours) > 0 ? Math.min(8760, Number(o.proxyTimeoutHours)) : 48,
+    // Approval Workflows editor — default off (sequential approval stays the engine behaviour)
+    parallelApproval: o.parallelApproval === undefined ? false : Boolean(o.parallelApproval),
   };
 }
 
@@ -109,7 +117,7 @@ export async function POST(req: NextRequest) {
     if (!body || typeof body !== 'object') {
       return NextResponse.json({ error: 'Invalid request body — send the workflow as JSON' }, { status: 400, headers: corsHeaders() });
     }
-    const { workflowType, name, description, tiers, fieldSensitivity } = body;
+    const { workflowType, name, description, tiers, fieldSensitivity, appliesTo, condition } = body;
     // BUG_525 — options persist alongside tiers so the engine + settings page
     // reload with the saved values.
     const options = normalizeOptions(body.options);
@@ -175,6 +183,9 @@ export async function POST(req: NextRequest) {
         alternateApproverReason: isAlternate ? sanitizeMultiLineText(String(t.alternateApproverReason), 2000) : (t?.alternateApproverReason ? sanitizeMultiLineText(String(t.alternateApproverReason), 2000) : null),
         alternateApproverAssignedBy: isAlternate ? auth.userId : (t?.alternateApproverAssignedBy || null),
         alternateApproverAssignedAt: isAlternate ? new Date().toISOString() : (t?.alternateApproverAssignedAt || null),
+        // Approval Workflows editor — SLA + breach action per level (kept whole so they round-trip)
+        slaHours: normalizeSlaHours(t?.slaHours),
+        onBreach: normalizeBreach(t?.onBreach),
       });
       // Audit log for alternate approver assignments (written inside the save transaction)
       if (isAlternate && t?.employeeId) {
@@ -191,10 +202,18 @@ export async function POST(req: NextRequest) {
     });
     let priorParsed: Record<string, unknown> = {};
     try { priorParsed = JSON.parse(String(existingBeforeUpsert?.config || '{}')) || {}; } catch { /* fresh */ }
+    // Approval Workflows editor — Trigger block; only overwritten when the editor sends it
+    const triggerAppliesTo = appliesTo !== undefined && appliesTo !== null ? sanitizeMultiLineText(String(appliesTo), 60) : undefined;
+    const triggerCondition = condition !== undefined && condition !== null ? sanitizeMultiLineText(String(condition), 60) : undefined;
+    const triggerBlock = {
+      ...(triggerAppliesTo ? { appliesTo: triggerAppliesTo } : {}),
+      ...(triggerCondition ? { condition: triggerCondition } : {}),
+    };
     const configJson = JSON.stringify({
       ...priorParsed,
       tiers: cleanTiers,
       options,
+      ...triggerBlock,
       ...(workflowType === 'update_profile' && fieldSensitivity && typeof fieldSensitivity === 'object' ? { fieldSensitivity } : {}),
     });
 
@@ -244,7 +263,7 @@ export async function POST(req: NextRequest) {
             userId: auth.userId,
             action: 'WORKFLOW_SAVED',
             module: 'employees',
-            details: `Workflow ${workflowType} saved — ${cleanTiers.length} level${cleanTiers.length === 1 ? '' : 's'} (${cleanTiers.map((t) => t.approverName || t.approverType).join(' → ')}), active: ${finalActive}, options: skipIfRequester=${options.skipIfRequester}, allowDelegation=${options.allowDelegation}, email=${options.notifyEmail}, inApp=${options.notifyInApp}, proxyTimeoutHours=${options.proxyTimeoutHours}`,
+            details: `Workflow ${workflowType} saved — ${cleanTiers.length} level${cleanTiers.length === 1 ? '' : 's'} (${cleanTiers.map((t) => t.approverName || t.approverType).join(' → ')}), active: ${finalActive}, options: skipIfRequester=${options.skipIfRequester}, allowDelegation=${options.allowDelegation}, parallel=${options.parallelApproval}, email=${options.notifyEmail}, inApp=${options.notifyInApp}, proxyTimeoutHours=${options.proxyTimeoutHours}`,
           },
         });
       });
@@ -261,7 +280,7 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({
-      config: { ...(saved || {}), config: undefined, parsedConfig: { ...priorParsed, tiers: cleanTiers, options } },
+      config: { ...(saved || {}), config: undefined, parsedConfig: { ...priorParsed, tiers: cleanTiers, options, ...triggerBlock } },
       message: finalActive ? 'Approval workflow saved and active' : 'Approval workflow saved as Draft',
     }, { headers: corsHeaders() });
   } catch (error: any) {
