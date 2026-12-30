@@ -110,7 +110,13 @@ export default function RegularizationReleasePanel() {
          * window's dates never linger as active state. */
         await load();
       } else {
-        setState((prev) => ({ ...(d as WindowState), payrollCutoffDayDefault: d.payrollCutoffDayDefault ?? prev?.payrollCutoffDayDefault ?? null }));
+        /* BUG_027: a successful release updates the status box immediately —
+         * no page reload. The full window state (open + cut-off date +
+         * days-left + release info, and the control prefill) is applied
+         * through the same applier the loader uses, and a stale load error
+         * is cleared. */
+        applyWindowState(d as WindowState);
+        setError(null);
       }
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : 'Action failed');
