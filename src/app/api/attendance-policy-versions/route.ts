@@ -16,6 +16,7 @@ import {
   draftFromSaved,
   nextVersion,
   nextPolicyCode,
+  policyContentMatchesRow,
 } from '@/lib/attendance-policy-wizard/model';
 
 function corsHeaders() {
@@ -154,6 +155,25 @@ export async function POST(req: NextRequest) {
     const versionsForCode = existing.filter((r) => r.policyCode === policyCode).map((r) => r.version);
     let version = typeof body.version === 'string' ? body.version.trim() : '';
     if (!version || versionsForCode.includes(version)) {
+      /* BUG_023: a double-clicked Save fires the same payload twice. When the
+       * requested (code, version) row already exists AND the content is
+       * identical, this is a duplicate — return the already-saved version
+       * instead of silently creating another one (the QA saw a v2 appear).
+       * Only genuinely different content falls through to the bump below. */
+      if (version) {
+        const dupe = await db.attendancePolicyVersion.findFirst({
+          where: { companyId, policyCode, version, status: 'active' },
+        });
+        if (dupe && policyContentMatchesRow(body, dupe)) {
+          return NextResponse.json(
+            {
+              message: `${policyCode} ${version} was already saved — duplicate request ignored`,
+              data: presentRow(dupe as unknown as Record<string, unknown>),
+            },
+            { status: 200, headers: corsHeaders() }
+          );
+        }
+      }
       const latest = versionsForCode[0] ?? null;
       version = nextVersion(latest);
     }

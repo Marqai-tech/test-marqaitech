@@ -656,6 +656,42 @@ export function buildSavePayload(d: PolicyDraft): PolicySavePayload {
   };
 }
 
+/* ─── BUG_023: server-side duplicate-save detection ───
+ * A double-clicked Save fires the same payload twice. The POST route bumps
+ * the version when it is already taken, which silently created a second
+ * (v2) version. When the requested (policyCode, version) row already exists
+ * AND the content is identical, the route must return that row instead of
+ * creating another one. The comparison mirrors exactly how the route
+ * serializes the payload columns. */
+export interface PolicyVersionRowLike {
+  name: unknown;
+  policyStatus: unknown;
+  scopeJson: unknown;
+  graceLateJson: unknown;
+  workingHoursJson: unknown;
+  overtimeJson: unknown;
+  weekendJson: unknown;
+  autoPresentJson: unknown;
+}
+
+export function policyContentMatchesRow(
+  payload: Record<string, unknown>,
+  row: PolicyVersionRowLike,
+): boolean {
+  const graceLate = (payload.graceLate ?? {}) as Record<string, unknown>;
+  const early = (payload.early ?? {}) as Record<string, unknown>;
+  return (
+    String(row.name ?? "") === String(payload.name ?? "").trim() &&
+    String(row.policyStatus ?? "Active") === String(payload.policyStatus ?? "Active") &&
+    String(row.scopeJson ?? "") === JSON.stringify(payload.scope ?? {}) &&
+    String(row.graceLateJson ?? "") === JSON.stringify({ ...graceLate, early }) &&
+    String(row.workingHoursJson ?? "") === JSON.stringify(payload.workingHours ?? {}) &&
+    String(row.overtimeJson ?? "") === JSON.stringify(payload.overtime ?? {}) &&
+    String(row.weekendJson ?? "") === JSON.stringify(payload.weekend ?? {}) &&
+    String(row.autoPresentJson ?? "") === JSON.stringify(payload.autoPresent ?? {})
+  );
+}
+
 /* ─── review summary (step 8 — change 8: reflects every revision) ─── */
 
 export interface ReviewRow { label: string; value: string }

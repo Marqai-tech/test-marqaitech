@@ -38,6 +38,7 @@ import {
   draftFromSaved,
   SCOPE_ALL,
   reviewNameLookupsFromOptions,
+  policyContentMatchesRow,
   isScopeWildcard,
 } from "./model.ts";
 
@@ -834,6 +835,40 @@ test("BUG_022: review resolves scope IDs to names via lookups", () => {
     wild.find((s) => s.title === "Policy applicability")?.fields.find((f) => f.label === label)?.value;
   assert.equal(wildRow("Branch/Location"), "All branches");
   assert.equal(wildRow("Employee exception"), "None — apply to the scope above");
+});
+
+/* ─── BUG_023: double-clicked Save must not create a second version ─── */
+test("BUG_023: identical save payload matches the stored row — duplicate detectable server-side", () => {
+  const draft = createDefaultPolicyDraft();
+  draft.name = "Hyderabad Policy";
+  const payload = JSON.parse(JSON.stringify(buildSavePayload(draft))) as Record<string, unknown>;
+
+  /* the row exactly as the POST route serializes it */
+  const row = {
+    name: String(payload.name ?? "").trim(),
+    policyStatus: "Active",
+    scopeJson: JSON.stringify(payload.scope ?? {}),
+    graceLateJson: JSON.stringify({ ...(payload.graceLate as object), early: payload.early ?? {} }),
+    workingHoursJson: JSON.stringify(payload.workingHours ?? {}),
+    overtimeJson: JSON.stringify(payload.overtime ?? {}),
+    weekendJson: JSON.stringify(payload.weekend ?? {}),
+    autoPresentJson: JSON.stringify(payload.autoPresent ?? {}),
+  };
+  assert.equal(policyContentMatchesRow(payload, row), true, "double-clicked identical payload is recognized");
+
+  const edited = { ...payload, name: "Hyderabad Policy (edited)" };
+  assert.equal(policyContentMatchesRow(edited, row), false, "edited payload is not a duplicate");
+
+  const reScope = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>;
+  (reScope.scope as Record<string, unknown>).locationId = "other-branch";
+  assert.equal(policyContentMatchesRow(reScope, row), false, "changed scope is not a duplicate");
+
+  /* round-trip: a save built from an edited draft never matches the old row */
+  const draft2 = createDefaultPolicyDraft();
+  draft2.name = "Hyderabad Policy";
+  draft2.graceLate.gracePeriodMinutes = draft.graceLate.gracePeriodMinutes + 5;
+  const payload2 = JSON.parse(JSON.stringify(buildSavePayload(draft2))) as Record<string, unknown>;
+  assert.equal(policyContentMatchesRow(payload2, row), false, "changed grace period is not a duplicate");
 });
 
 /* ─── whole-draft validation drives the glowing Next button ─── */
