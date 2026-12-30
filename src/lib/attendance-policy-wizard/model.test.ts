@@ -37,6 +37,7 @@ import {
   summarizeForReview,
   draftFromSaved,
   SCOPE_ALL,
+  reviewNameLookupsFromOptions,
   isScopeWildcard,
 } from "./model.ts";
 
@@ -781,6 +782,58 @@ test("BUG_021: back-fill window rejects -1/abc/empty with clear messages", () =>
   /* server-side path: validateAll covers the same rule */
   d.autoPresent.backfillWindowDays = -1;
   assert.match(validateAll(d).errors["auto-present.backfillWindowDays"] ?? "", /between 0 and 365/);
+});
+
+/* ─── BUG_022: Review shows branch/department/shift/employee names, not IDs ─── */
+test("BUG_022: review resolves scope IDs to names via lookups", () => {
+  const d = createDefaultPolicyDraft();
+  d.scope.branchRequired = true;
+  d.scope.departmentRequired = true;
+  d.scope.locationId = "cmwvrowy200052cu86yruhlni";
+  d.scope.departmentId = "cmwx0aaa00006zu86yruhlni2";
+  d.scope.shiftId = "cmwy1bbb00007zu86yruhlni3";
+  d.scope.employeeExceptionId = "cmwz2ccc00008zu86yruhlni4";
+
+  const lookups = reviewNameLookupsFromOptions({
+    locations: [
+      { value: SCOPE_ALL, label: "All locations" },
+      { value: "cmwvrowy200052cu86yruhlni", label: "Hyderabad — HITEC City" },
+    ],
+    departments: [
+      { value: SCOPE_ALL, label: "All departments" },
+      { value: "cmwx0aaa00006zu86yruhlni2", label: "Engineering" },
+    ],
+    shifts: [
+      { value: SCOPE_ALL, label: "All shifts" },
+      { value: "cmwy1bbb00007zu86yruhlni3", label: "General (09:30-18:30)" },
+    ],
+    employees: [
+      { value: "", label: "None — apply to the scope above" },
+      { value: "cmwz2ccc00008zu86yruhlni4", label: "Aarav Sharma — EMP001" },
+    ],
+  });
+
+  const sections = summarizeForReview(d, lookups);
+  const applicability = sections.find((s) => s.title === "Policy applicability");
+  const row = (label: string) => applicability?.fields.find((f) => f.label === label)?.value;
+  assert.equal(row("Branch/Location"), "Hyderabad — HITEC City (applied in rule validation)");
+  assert.equal(row("Department"), "Engineering (applied in rule validation)");
+  assert.equal(row("Shift"), "General (09:30-18:30)");
+  assert.equal(row("Employee exception"), "Aarav Sharma — EMP001");
+
+  /* without lookups the raw id survives (option lists failed to load) */
+  const raw = summarizeForReview(d);
+  const rawRow = (label: string) =>
+    raw.find((s) => s.title === "Policy applicability")?.fields.find((f) => f.label === label)?.value;
+  assert.equal(rawRow("Branch/Location"), "cmwvrowy200052cu86yruhlni (applied in rule validation)");
+
+  /* wildcard selections keep their All/None labels */
+  const d2 = createDefaultPolicyDraft();
+  const wild = summarizeForReview(d2, lookups);
+  const wildRow = (label: string) =>
+    wild.find((s) => s.title === "Policy applicability")?.fields.find((f) => f.label === label)?.value;
+  assert.equal(wildRow("Branch/Location"), "All branches");
+  assert.equal(wildRow("Employee exception"), "None — apply to the scope above");
 });
 
 /* ─── whole-draft validation drives the glowing Next button ─── */

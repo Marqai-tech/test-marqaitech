@@ -37,6 +37,7 @@ import {
   nextVersion,
   buildSavePayload,
   summarizeForReview,
+  reviewNameLookupsFromOptions,
   SCOPE_ALL,
   type PolicyDraft,
 } from '@/lib/attendance-policy-wizard/model';
@@ -542,7 +543,8 @@ export default function AttendancePolicyRulesPage() {
   /* ───────────────────────── VIEW MODE ───────────────────────── */
   if (mode === 'view' && viewing) {
     const d = draftFromSaved(viewing as unknown as Record<string, unknown>);
-    const sections = summarizeForReview(d);
+    /* BUG_022: view mode shows branch/department/shift/employee names too */
+    const sections = summarizeForReview(d, reviewNameLookupsFromOptions(scope));
     return (
       <div className="space-y-4">
         <div className="flex items-center justify-between">

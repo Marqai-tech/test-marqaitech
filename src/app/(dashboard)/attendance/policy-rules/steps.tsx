@@ -12,6 +12,7 @@ import {
   hoursInputToMinutes,
   nextVersion,
   summarizeForReview,
+  reviewNameLookupsFromOptions,
   type PolicyDraft,
 } from '@/lib/attendance-policy-wizard/model';
 import {
@@ -906,8 +907,10 @@ export function StepAutoPresent(p: StepProps) {
 }
 
 /* ─────────────── Step 8 — Review & configure (change 8: follows all changes) ─────────────── */
-export function StepReview({ draft }: StepProps) {
-  const sections = summarizeForReview(draft);
+export function StepReview({ draft, scope }: StepProps) {
+  /* BUG_022: branch/department/shift/employee selections render their names —
+   * lookups come from the same option lists the pickers use. */
+  const sections = summarizeForReview(draft, reviewNameLookupsFromOptions(scope));
   return (
     <div className="space-y-4">
       <Card

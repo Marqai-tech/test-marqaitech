@@ -661,16 +661,47 @@ export function buildSavePayload(d: PolicyDraft): PolicySavePayload {
 export interface ReviewRow { label: string; value: string }
 export interface ReviewSection { title: string; fields: ReviewRow[] }
 
+/* BUG_022: the draft scope stores branch/department/shift/employee IDs
+ * (cuid codes). The Review step must display the human names, so the page
+ * passes name lookups built from the same option lists the pickers use. */
+export interface ReviewNameLookups {
+  branchNames?: Record<string, string>;
+  departmentNames?: Record<string, string>;
+  shiftNames?: Record<string, string>;
+  employeeNames?: Record<string, string>;
+}
+
+/** id → display name; unknown/missing ids fall back to the raw value. */
+const lookupName = (names: Record<string, string> | undefined, id: string): string =>
+  (id && names && names[id]) || id;
+
+/** Build ReviewNameLookups from picker option lists (wildcards excluded). */
+export function reviewNameLookupsFromOptions(options: {
+  locations?: { value: string; label: string }[];
+  departments?: { value: string; label: string }[];
+  shifts?: { value: string; label: string }[];
+  employees?: { value: string; label: string }[];
+}): ReviewNameLookups {
+  const map = (list?: { value: string; label: string }[]): Record<string, string> =>
+    Object.fromEntries((list ?? []).filter((o) => o.value).map((o) => [o.value, o.label]));
+  return {
+    branchNames: map(options.locations),
+    departmentNames: map(options.departments),
+    shiftNames: map(options.shifts),
+    employeeNames: map(options.employees),
+  };
+}
+
 const onOff = (b: boolean): string => (b ? "On" : "Off");
 
-export function summarizeForReview(d: PolicyDraft): ReviewSection[] {
-  const scopeAll = (v: string, allLabel: string): string =>
-    isScopeWildcard(v) ? allLabel : v;
-  const scopeRow = (v: string, required: boolean, allLabel: string): string => {
+export function summarizeForReview(d: PolicyDraft, lookups: ReviewNameLookups = {}): ReviewSection[] {
+  const scopeAll = (v: string, allLabel: string, names?: Record<string, string>): string =>
+    isScopeWildcard(v) ? allLabel : lookupName(names, v);
+  const scopeRow = (v: string, required: boolean, allLabel: string, names?: Record<string, string>): string => {
     /* BUG-005: a required-toggle-OFF dimension is disabled — its stored value
      * is never applied, so the Review shows the All label for it. */
     if (isScopeWildcard(v) || !required) return allLabel;
-    return v + " (applied in rule validation)";
+    return lookupName(names, v) + " (applied in rule validation)";
   };
   return [
     {
@@ -689,12 +720,12 @@ export function summarizeForReview(d: PolicyDraft): ReviewSection[] {
     {
       title: "Policy applicability",
       fields: [
-        { label: "Branch/Location", value: scopeRow(d.scope.locationId, d.scope.branchRequired, "All branches") },
+        { label: "Branch/Location", value: scopeRow(d.scope.locationId, d.scope.branchRequired, "All branches", lookups.branchNames) },
         { label: "Employment type", value: scopeAll(d.scope.employmentType, "All types") },
-        { label: "Department", value: scopeRow(d.scope.departmentId, d.scope.departmentRequired, "All departments") },
+        { label: "Department", value: scopeRow(d.scope.departmentId, d.scope.departmentRequired, "All departments", lookups.departmentNames) },
         { label: "Grade", value: scopeRow(d.scope.gradeCategory, d.scope.gradeRequired, "All grades") },
-        { label: "Shift", value: scopeAll(d.scope.shiftId, "All shifts") },
-        { label: "Employee exception", value: scopeAll(d.scope.employeeExceptionId, "None — apply to the scope above") },
+        { label: "Shift", value: scopeAll(d.scope.shiftId, "All shifts", lookups.shiftNames) },
+        { label: "Employee exception", value: scopeAll(d.scope.employeeExceptionId, "None — apply to the scope above", lookups.employeeNames) },
       ],
     },
     {
