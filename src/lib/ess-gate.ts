@@ -79,9 +79,17 @@ export function isLegacyEssActive(
 // onboarding status page, notifications and logout". Logout is an action on
 // the shell (always rendered), so the page allow-list carries only the two
 // routes.
+// QA BUG-003 (2026-12-30): an ESS-locked (pending-onboarding) employee who is
+// invited as an INTERVIEW PANEL MEMBER must still reach My Interviews to
+// accept/decline the invite — the "candidate is emailed only after every
+// panel member accepts" rule makes a locked panel member a permanent dead
+// end for the whole interview confirmation flow. The page is own-data only,
+// and every panel action (accept-decline / start / end / feedback) enforces
+// "assigned panel member or HR" server-side, so the extra route is safe.
 export const ESS_ALLOWED_PAGE_PREFIXES = [
   '/onboarding-portal',
   '/notifications',
+  '/my-interviews',
 ] as const;
 
 export function isEssAllowedPath(pathname?: string | null): boolean {
@@ -131,6 +139,14 @@ const ESS_ALLOWED_API_RULES: EssApiRule[] = [
     methods: ['GET', 'POST', 'DELETE'],
   },
   { prefix: '/api/users/profile', methods: ['GET', 'PATCH'] },     // BUG_558 — own avatar / phone
+  // QA BUG-003 (2026-12-30) — invited interview panel members who are still
+  // ESS-locked (pending onboarding) must be able to LIST their own interviews
+  // (scope=mine), respond to the invite (accept-decline) and later submit
+  // feedback / start / end their own rounds. Every write is enforced as
+  // "assigned panel member or HR" inside /api/interviews, so these rules
+  // never widen access beyond the caller's own rows.
+  { prefix: '/api/interviews', methods: ['GET', 'PATCH'] },
+  { pattern: /^\/api\/interviews\/[^/]+\/accept-decline$/, methods: ['POST'] },
   { prefix: '/api/employee-masters', methods: ['GET'] },            // BUG_558 — dropdown masters
   { prefix: '/api/geo/pincode', methods: ['GET'] },                 // BUG_558 — public PIN lookup
   // Feed + mark-read only. Exact path: the admin sub-resources under
