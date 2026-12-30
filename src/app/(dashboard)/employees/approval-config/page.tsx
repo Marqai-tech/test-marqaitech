@@ -13,7 +13,7 @@ import {
   normalizeTier, buildWorkflowPayload, validateWorkflowTiers, describeChain, slaLabel, breachLabel,
 } from '@/lib/approval-workflow-form';
 import '../emp-styles.css';
-import './approval-workflows.css';
+import '../approval-workflows.css';
 
 /** [key, name, module link, description, design category (left-list sub-line)] */
 const WF_TYPES: [string, string, string, string, string][] = [
