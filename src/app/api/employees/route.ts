@@ -1182,6 +1182,20 @@ export async function POST(request: Request) {
           const internish = /intern|trainee/i.test(String(empType || ''));
           if (empRules.probationNotice.probEnabled && noticeRow.probationMonths > 0 && !internish) {
             body.employeeStatus = 'probation';
+          } else if (
+            // QA cycle E — HR typed a "Probation Period" on Add Employee but the
+            // configuration has no months row for this employment type: honour the
+            // typed days (probation enabled in config wins over "no row"); when the
+            // configuration disables probation entirely it still wins.
+            empRules.probationNotice.probEnabled && !internish && Number(body.probationDays) > 0 &&
+            body.probationEndDate === undefined
+          ) {
+            body.employeeStatus = 'probation';
+            const d = new Date(String(body.dateOfJoining || ''));
+            if (!isNaN(d.getTime())) {
+              d.setDate(d.getDate() + Number(body.probationDays));
+              body.probationEndDate = d.toISOString().split('T')[0];
+            }
           } else {
             body.employeeStatus = 'confirmed';
           }

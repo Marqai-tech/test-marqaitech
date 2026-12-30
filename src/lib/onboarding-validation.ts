@@ -211,10 +211,15 @@ export function summarizeRequiredDocumentSlots(
 }
 
 function slotIsUploaded(docs: DocumentRowLike[], slot: DocumentSlot): boolean {
+  // QA cycle A — a slot is satisfied by its exact type OR any alias type: the
+  // offer-letter slot is typed 'contract' while the upload API / picker writes
+  // 'offer_letter', so an exact-only match reported "Signed offer letter
+  // is required" forever. Same category is still required.
+  const aliases = DOC_TYPE_ALIASES[slot.key] || [slot.type];
   return docs.some(d =>
     !!d
     && d.category === slot.category
-    && d.type === slot.type
+    && (d.type === slot.type || aliases.includes(String(d.type || '')))
     && d.status !== 'archived'
     && d.status !== 'requested'
     // Live rows carry the data-URL fileUrl; summary rows (BUG_461) carry hasFile.
