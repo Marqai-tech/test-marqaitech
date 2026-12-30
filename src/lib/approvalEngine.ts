@@ -202,13 +202,26 @@ async function ensureRefTables(db: DbLike): Promise<void> {
   await x(db, `CREATE UNIQUE INDEX IF NOT EXISTS "ApprovalRefNo_tenant_requestNo_key" ON "ApprovalRefNo"("tenantId","requestNo")`);
 }
 
-/** Seed the tenant counter from the highest REQ number the engine table holds. */
+/**
+ * Seed the tenant counter from the highest REQ number the engine table holds.
+ *
+ * QA cycle D/E — two defects made the ATOMIC path dead on every call, so the
+ * engine always fell back to the non-atomic MAX+1 query (duplicate REQ numbers
+ * under concurrency; the counter row never advanced):
+ *   1. `'\D'` in a JS template literal is the string "D" (the backslash is an
+ *      escape character), so Postgres received regexp_replace(.., 'D', ..) and
+ *      "REQ-001"::int raised "invalid input syntax for type integer";
+ *   2. ON CONFLICT DO NOTHING never repaired a counter that had fallen behind
+ *      the numbers already handed out (e.g. by the fallback path). The upsert
+ *      now raises the stored value to the highest existing number — never
+ *      lowers it — so the sequence stays collision-free and self-heals.
+ */
 async function seedSequence(db: DbLike, tenantId: string): Promise<void> {
   await db.$executeRawUnsafe(
     `INSERT INTO "ApprovalSequence"("tenantId","n")
-     SELECT $1, COALESCE(MAX(NULLIF(regexp_replace("requestNo", '\D', '', 'g'), '')::int), 0)
+     SELECT $1, COALESCE(MAX(NULLIF(regexp_replace("requestNo", '\\D', '', 'g'), '')::int), 0)
        FROM "ApprovalRequest" WHERE "tenantId" = $1
-     ON CONFLICT ("tenantId") DO NOTHING`,
+     ON CONFLICT ("tenantId") DO UPDATE SET "n" = GREATEST("ApprovalSequence"."n", EXCLUDED."n")`,
     tenantId,
   );
 }
