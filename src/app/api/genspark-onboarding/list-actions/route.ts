@@ -181,6 +181,39 @@ export async function POST(request: NextRequest) {
       try {
         await createNotification({ tenantId, userId: uid, title, message, type, category: 'onboarding', link });
       } catch { /* best-effort */ }
+      /* ── Internal inbox mirror (BUG-REC-008 pattern) ──
+         Serverless runtimes cannot open raw SMTP connections, so outbound
+         onboarding mail would silently vanish. Mirror every onboarding
+         notification into the recipient's Collaboration → Email inbox
+         (EmailMessage row) — the notification is DB-evidenced and visible
+         inside the HRMS on ANY provider status. */
+      try {
+        const emp = (await db.$queryRawUnsafe(
+          `SELECT e."id", e."companyId", e."email", u."email" AS "userEmail"
+             FROM "User" u LEFT JOIN "Employee" e ON e."userId" = u."id"
+            WHERE u."id" = $1 LIMIT 1`,
+          uid,
+        ).catch(() => [])) as Array<{ id: string | null; companyId: string | null; email: string | null; userEmail: string | null }>;
+        const row = emp[0];
+        const toAddr = row?.userEmail || row?.email;
+        if (row && toAddr) {
+          await (db as any).emailMessage.create({
+            data: {
+              subject: `[Onboarding] ${title}`,
+              body: message,
+              fromAddress: 'notifications@3boxeshrms.com',
+              fromName: '3Boxes HRMS — Onboarding',
+              toAddresses: JSON.stringify([toAddr]),
+              folder: 'inbox',
+              isRead: false,
+              labels: JSON.stringify(['Notification', 'onboarding']),
+              toEmployeeId: row.id || null,
+              companyId: row.companyId || null,
+              createdByFlow: 'notification',
+            },
+          });
+        }
+      } catch { /* best-effort — the in-app notification already exists */ }
     };
 
     /* ── 1. ADD TASK ────────────────────────────────────────────────── */
