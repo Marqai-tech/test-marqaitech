@@ -95,6 +95,16 @@ export async function PATCH(request: Request) {
       actorRole: auth.role,
     };
 
+    // QA cycle A — HR's first verification decision starts the verification
+    // stage: submitted_for_verification (or a resubmission) → verification_in_progress.
+    // Without this step the lifecycle stayed 'Submitted for Verification' while
+    // HR worked through the sections, and the LAST verify could never reach
+    // pending_approval (that edge only exists from verification_in_progress, so
+    // maybeMoveToApproval's transition was swallowed as non-fatal).
+    if (action === 'verify' || action === 'verify_all') {
+      await startVerificationStage(db, employeeId, actor);
+    }
+
     // §6.2 — verify_all / return_all fan out across every employee-filled
     // section. BUG_415: only sections that are actually awaiting HR are
     // touched — verify_all skips needs_correction / not_started / verified
@@ -260,6 +270,11 @@ async function maybeMoveToApproval(
 ): Promise<string | null> {
   const allVerified = await allSectionsVerified(db, employeeId);
   if (!allVerified) return null;
+  // QA cycle A — pending_approval is only reachable from verification_in_progress;
+  // a row still at submitted_for_verification / resubmitted (e.g. sections
+  // verified before the stage transition existed) steps there first so the
+  // approval hand-off is never silently dropped.
+  await startVerificationStage(db, employeeId, { actorUserId: auth.userId, actorName, actorRole: null });
   // Create the activation approval chain + transition to pending_approval.
   // BUG_513 — no chain is created when the workflow is unconfigured; the
   // employee must not move to pending_approval without an approver audience.
@@ -279,6 +294,30 @@ async function maybeMoveToApproval(
     // Non-fatal
   }
   return null;
+}
+
+/**
+ * QA cycle A — move a profile that HR has started verifying into the
+ * verification stage. Allowed edges: submitted_for_verification →
+ * verification_in_progress and resubmitted → verification_in_progress. Any
+ * other current status is left untouched (the check is a no-op, never an error).
+ */
+async function startVerificationStage(
+  db: Awaited<ReturnType<typeof getDb>>,
+  employeeId: string,
+  actor: { actorUserId: string; actorName: string | null; actorRole: string | null },
+): Promise<void> {
+  try {
+    const row = await db.employee.findUnique({ where: { id: employeeId }, select: { lifecycleStatus: true } });
+    const current = String(row?.lifecycleStatus || '');
+    if (current !== 'submitted_for_verification' && current !== 'resubmitted') return;
+    await transitionLifecycle(db, employeeId, 'verification_in_progress', {
+      ...actor,
+      reason: 'HR started verifying the submitted profile sections',
+    });
+  } catch (err) {
+    console.warn('[section-verification] verification_in_progress transition skipped:', err instanceof Error ? err.message : err);
+  }
 }
 
 type AuthInfo = Awaited<ReturnType<typeof getAuthInfo>>;
