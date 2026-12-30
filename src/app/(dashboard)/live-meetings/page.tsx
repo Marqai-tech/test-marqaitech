@@ -8,9 +8,11 @@
  * deep links are unchanged.)
  *
  * Lobby: start an instant meeting (server-generated unique code) or join an
- * existing room by code. The room itself runs on the HRMS backend — a
- * CallLog row is the room, signaling is DB-relayed (CallSignal), and media
- * flows peer-to-peer between browsers (WebRTC mesh) via MiroCallOverlay.
+ * existing room by code. Rooms are provisioned on the MiroTalk SFU (the
+ * Meetings module engine policy — POST /api/meetings refuses with an
+ * actionable error when the SFU is not configured); the in-meeting screen is
+ * MiroCallOverlay, which mounts the signed SFU room iframe for every
+ * participant.
  *
  * The existing HRMS Meetings records (Onboarding2Meeting UI/routes/table)
  * remain untouched; /api/meetings/join?meetingId=… provisions their rooms.
@@ -173,8 +175,8 @@ export default function MeetingsPage() {
       <div className="flex flex-col gap-1">
         <h1 className="text-xl font-bold text-[#1B1D21] sm:text-2xl">Meetings</h1>
         <p className="text-sm text-[#6E7079]">
-          Secure peer-to-peer video meetings on the built-in 3Boxes meeting
-          server — media flows directly between participants.
+          Video meetings run on the organization&apos;s MiroTalk SFU meeting
+          server — reliable audio and video across networks.
         </p>
       </div>
 

@@ -153,6 +153,21 @@ export async function POST(request: NextRequest) {
       if (!/^[A-Za-z0-9_-]{3,64}$/.test(room)) {
         return NextResponse.json({ error: 'Invalid room code' }, { status: 400 });
       }
+      /* SFU-only engine policy for LOBBY room codes (Meetings module — no
+       * native P2P fallback). Onboarding meeting rooms (mtg-…) keep their
+       * existing engine behavior and are exempt from this check. */
+      if (!mirotalkConfigured() && !room.startsWith('mtg-')) {
+        return NextResponse.json(
+          {
+            error:
+              'Meetings run on the MiroTalk SFU video server, which is not configured for this deployment. ' +
+              'Ask your administrator to set MIROTALK_URL (the SFU base URL, e.g. https://sfu.your-domain.com) ' +
+              'and MIROTALK_API_KEY in the server environment and deploy again. Chat calls are not affected.',
+            code: 'MEETINGS_SFU_NOT_CONFIGURED',
+          },
+          { status: 503 },
+        );
+      }
       targetCode = room;
     } else {
       return NextResponse.json({ error: 'Provide a room code or meetingId' }, { status: 400 });
@@ -255,6 +270,26 @@ export async function POST(request: NextRequest) {
      * so everyone still lands in the same meeting and the accept route mints
      * each participant's signed SFU join URL. */
     if (scheduledId && useMiroTalk && call.provider === 'native_webrtc') {
+      call = await db.callLog
+        .update({
+          where: { id: call.id },
+          data: { provider: 'mirotalksfu', meetingUrl: mirotalkRoomBaseUrl(targetCode) },
+          include: { participants: { select: { userId: true } } },
+        })
+        .catch(() => call);
+    }
+
+    /* Engine migration (lobby rooms): a room provisioned BEFORE the SFU-only
+     * policy existed (legacy native_webrtc row joined by code) is switched to
+     * the SFU now — same healing pattern as scheduled rooms, so re-joined
+     * lobby rooms move onto the SFU engine. Onboarding rooms (mtg-…) keep
+     * their existing engine behavior. */
+    if (
+      !scheduledId &&
+      useMiroTalk &&
+      call.provider === 'native_webrtc' &&
+      !targetCode.startsWith('mtg-')
+    ) {
       call = await db.callLog
         .update({
           where: { id: call.id },

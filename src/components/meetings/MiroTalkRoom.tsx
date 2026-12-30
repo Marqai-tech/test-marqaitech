@@ -4,9 +4,12 @@
  * MiroTalkRoom — responsive MiroTalk SFU video call room for the HRMS layout.
  *
  * When rendered (or "Join Meeting" is clicked), it calls
- * POST /api/meetings/join to obtain the authenticated, participant-specific
- * join URL (name/email/avatar/presenter resolved SERVER-SIDE from the JWT)
- * and renders it in a full-height sandboxed-by-permissions <iframe>.
+ * POST /api/meetings/join to resolve the room server-side (auth, meeting
+ * status, organizer/participant/admin authorization, engine room
+ * provisioning), then mints THIS participant's signed SFU join URL via
+ * POST /api/collaboration/chat/calls/[id]/accept (the same authenticated
+ * engine flow MiroCall.joinMeeting uses) and renders it in a full-height
+ * sandboxed-by-permissions <iframe>.
  *
  * The MiroTalk SFU UI inside the iframe provides the Teams-style meeting
  * experience: participant tiles, mic / camera / screen-share controls, chat,
@@ -69,7 +72,29 @@ export function MiroTalkRoom({
       });
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || 'Failed to join the meeting');
-      setJoinUrl(d.joinUrl as string);
+
+      // Second hop — mint THIS participant's signed SFU join URL via the
+      // authenticated accept route. /api/meetings/join returns only room
+      // metadata (room/callId/presenter…); the signed, participant-specific
+      // meetingUrl is minted by accept (same engine flow as
+      // MiroCall.joinMeeting).
+      const r2 = await fetch(`/api/collaboration/chat/calls/${d.callId}/accept`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({}),
+        signal: ac.signal,
+      });
+      const d2 = await r2.json();
+      if (!r2.ok) throw new Error(d2.error || 'Failed to join the meeting');
+      const joinUrlFromSfu = (d2.call?.meetingUrl ?? null) as string | null;
+      if (!joinUrlFromSfu) {
+        throw new Error('This room is not served by the MiroTalk SFU video server.');
+      }
+
+      setJoinUrl(joinUrlFromSfu);
       setPresenter(Boolean(d.presenter));
       setResolvedRoom(String(d.room || ''));
       setPhase('in-meeting');
