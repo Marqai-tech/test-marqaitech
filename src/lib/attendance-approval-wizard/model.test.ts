@@ -394,6 +394,26 @@ test("step validation: sla hours bounds 1..168", () => {
   assert.equal(validateStep("sla", d).ok, true);
 });
 
+test("BUG_054: 0 hours shows the exact QA message under the sla.slaHours key", () => {
+  const d = createDefaultApprovalDraft();
+  d.sla.slaHours = 0;
+  const r = validateStep("sla", d);
+  /* the key the Step-3 field renders — a disabled Next now has its reason */
+  assert.equal(r.errors["sla.slaHours"], "Enter hours between 1 and 168");
+  assert.equal(r.ok, false);
+  /* the same message covers the upper bound */
+  d.sla.slaHours = 169;
+  assert.equal(validateStep("sla", d).errors["sla.slaHours"], "Enter hours between 1 and 168");
+  /* and a cleared field (NaN from an empty input) */
+  d.sla.slaHours = Number.NaN;
+  assert.equal(validateStep("sla", d).errors["sla.slaHours"], "Enter hours between 1 and 168");
+  /* a valid value stays clean */
+  d.sla.slaHours = 24;
+  const ok = validateStep("sla", d);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.errors["sla.slaHours"], undefined);
+});
+
 test("availability / preview / finish steps validate the default draft as ok", () => {
   const d = createDefaultApprovalDraft();
   for (const key of ["availability", "preview", "finish"] as const) {

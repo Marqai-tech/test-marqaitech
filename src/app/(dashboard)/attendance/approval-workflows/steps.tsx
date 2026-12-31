@@ -802,7 +802,10 @@ export function StepSla(p: AwStepProps) {
       </p>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <Field label="Approval SLA per level *" required error={errors.slaHours} helper="Hours an approver has before escalation (1–168).">
+        {/* BUG_054: the field reads the same key the sla validator writes
+         * (errors.slaHours never existed, so a disabled Next had no reason) —
+         * and the message is the QA's exact "Enter hours between 1 and 168". */}
+        <Field label="Approval SLA per level *" required error={errors['sla.slaHours']} helper="Hours an approver has before escalation (1–168).">
           <div className="flex items-center gap-2">
             <input
               type="number"
