@@ -1224,6 +1224,12 @@ export default function UpdateRequestsPage() {
   const cnt = (s: string) => s === 'All' ? norm.length : norm.filter(r => r.s.toLowerCase() === s.toLowerCase()).length;
   const photoItems = useMemo(() => norm.filter(r => r.isPhoto), [norm]);
   const photoPendingCount = photoItems.filter(r => r.s === 'Pending').length + ((me?.avatarPending && !photoItems.some(r => r.s === 'Pending')) ? 1 : 0);
+  // BUG_411 — the Photos badge counts EVERY photo request (pending AND decided):
+  // "Photo requests should be counted and listed under the Photos tab" — a
+  // decided photo request must still be counted here and listed in the tab.
+  // The parked avatarPending (header-widget upload without a request row) also
+  // counts so the badge is never 0 while a photo waits for HR.
+  const photoCount = photoItems.length + ((me?.avatarPending && !photoItems.some(r => r.s === 'Pending')) ? 1 : 0);
   const list = tab === 'Photos' ? [] : norm.filter(r => tab === 'All' || r.s.toLowerCase() === tab.toLowerCase());
   const r = list[sel] || list[0];
   const [lightbox, setLightbox] = useState<string | null>(null);
@@ -1290,7 +1296,7 @@ export default function UpdateRequestsPage() {
           {/* BUG_445 — reviewer-approved requests keep the status 'approved' and
               list under "Approved"; only low-risk self-service changes are
               "Auto-applied". BUG_411 — Photos tab with its own count. */}
-          <Tabs tabs={[['All', cnt('All')], ['Pending', cnt('Pending')], ['Photos', photoPendingCount], ['Auto-applied', cnt('Auto-applied')], ['Approved', cnt('Approved')], ['Rejected', cnt('Rejected')], ['Withdrawn', cnt('Withdrawn')]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
+          <Tabs tabs={[['All', cnt('All')], ['Pending', cnt('Pending')], ['Photos', photoCount], ['Auto-applied', cnt('Auto-applied')], ['Approved', cnt('Approved')], ['Rejected', cnt('Rejected')], ['Withdrawn', cnt('Withdrawn')]]} value={tab} onChange={(t: string) => { setTab(t); setSel(0); }} />
           {tab === 'Photos' ? (
             <PhotosTab
               me={me}
@@ -1362,6 +1368,11 @@ export default function UpdateRequestsPage() {
                 {r.s === 'Auto-applied' && !r.reviewer && (
                   <div className="info-b g" style={MT12}><Icon name="check" size={15} /><div><b>Auto-applied.</b> This was a low-risk change, so no reviewer decision was needed{r.eff ? ` — applied on ${r.eff}` : ''}.</div></div>
                 )}
+                {/* HRMS_BUG_445 — a request sent back for correction is its own state:
+                    nothing was applied, the reviewer's remarks say what to fix. */}
+                {r.s === 'Needs correction' && (
+                  <div className="info-b a" style={MT12}><Icon name="alert" size={15} /><div><b>Sent back for correction.</b> Nothing was changed on your record — read the reviewer comments and raise a fresh request with the corrected details.</div></div>
+                )}
                 <Section title="Approval progress">
                   {/* BUG_387/445 — the timeline follows the route the request really took:
                       low-risk changes never pass a reviewer, so no fake "Manager review" step. */}
@@ -1380,7 +1391,7 @@ export default function UpdateRequestsPage() {
                   )}
                 </Section>
                 <div className="ffoot">
-                  <span className="muted xs">{r.s === 'Pending' ? 'You can withdraw until a reviewer acts on it' : r.s === 'Rejected' ? 'Fix the issue and raise a fresh request' : r.s === 'Withdrawn' ? 'You withdrew this request — raise a fresh one any time' : 'Changes are now on your profile and in your edit log'}</span>
+                  <span className="muted xs">{r.s === 'Pending' ? 'You can withdraw until a reviewer acts on it' : r.s === 'Rejected' ? 'Fix the issue and raise a fresh request' : r.s === 'Withdrawn' ? 'You withdrew this request — raise a fresh one any time' : r.s === 'Needs correction' ? 'HR sent this back — raise a fresh request with the corrected details' : r.s === 'Draft' ? 'Draft — submit it to send it for approval' : 'Changes are now on your profile and in your edit log'}</span>
                   <div className="row g8">
                     {/* BUG_405/446 — the requester's ONLY action: Withdraw, while Pending.
                         Approve / Reject are never shown to the requester (BUG_403). */}

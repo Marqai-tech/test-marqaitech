@@ -293,7 +293,9 @@ export function EmpCodeSettings({ ctx }: { ctx: SectionCtx }) {
       <div className="stack">
         <Field label="Series Name" req><Input value={sd.name} maxLength={40} onChange={e => setSd({ ...sd, name: e.target.value })} placeholder="e.g. Default" /></Field>
         <Grid cols={2}>
-          <Field label="Prefix" req><Input value={sd.prefix} maxLength={6} onChange={e => setSd({ ...sd, prefix: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') })} /></Field>
+          {/* BUG_437 — advisory: prefix should match the series name so IDs
+              stay recognizable; block saving an empty prefix stays above. */}
+          <Field label="Prefix" req hint={sd.name.trim() && sd.prefix.trim() && !sd.name.trim().toUpperCase().startsWith(sd.prefix.trim()) ? `Advisory: "${sd.name.trim()}" series usually uses a matching prefix (e.g. ${sd.name.trim().replace(/[^A-Za-z0-9]/g, '').slice(0, 4).toUpperCase()})` : undefined}><Input value={sd.prefix} maxLength={6} onChange={e => setSd({ ...sd, prefix: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') })} /></Field>
           <Field label="Suffix"><Input value={sd.suffix} maxLength={6} placeholder="None" onChange={e => setSd({ ...sd, suffix: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '') })} /></Field>
           <Field label="Starting Number" req><Input value={sd.startNumber} onChange={e => setSd({ ...sd, startNumber: e.target.value.replace(/\D/g, '') })} /></Field>
           <Field label="Number of Digits" req><Seg mono value={sd.digits} set={v => setSd({ ...sd, digits: v })} options={[3, 4, 5, 6]} /></Field>

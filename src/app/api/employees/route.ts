@@ -1445,6 +1445,37 @@ export async function POST(request: Request) {
     }
     const paymentMode = paymentModeInput || 'Bank Transfer';
 
+    // ─── BUG_626 — Contract End Date validation (API side) ───
+    // For tenure types that carry contract dates, the end date must be AFTER
+    // the contract start date (the start falls back to the date of joining,
+    // exactly like the form field defaults) and NOT in the past. Only a
+    // PROVIDED end date is validated — other callers (bulk import, API
+    // clients) that omit contract dates are unaffected.
+    {
+      const contractStartRaw = typeof body.contractStartDate === 'string' && body.contractStartDate.trim() ? body.contractStartDate.trim() : null;
+      const contractEndRaw = typeof body.contractEndDate === 'string' && body.contractEndDate.trim() ? body.contractEndDate.trim() : null;
+      if (contractEndRaw) {
+        const endD = new Date(contractEndRaw);
+        const startSource = contractStartRaw || (typeof dateOfJoining === 'string' && dateOfJoining ? dateOfJoining : null);
+        const startD = startSource ? new Date(startSource) : null;
+        const todayD = new Date(); todayD.setHours(0, 0, 0, 0);
+        const invalidEnd = isNaN(endD.getTime())
+          || (startD && !isNaN(startD.getTime()) && endD.getTime() < startD.getTime())
+          || endD.getTime() < todayD.getTime();
+        if (invalidEnd) {
+          const why = isNaN(endD.getTime())
+            ? 'is not a valid date'
+            : startD && !isNaN(startD.getTime()) && endD.getTime() < startD.getTime()
+              ? 'must be after the Contract Start Date'
+              : 'cannot be in the past';
+          return NextResponse.json(
+            { error: `Contract End Date ${why}`, code: 'CONTRACT_DATE_INVALID', field: 'contractEndDate' },
+            { status: 400, headers: corsHeaders() }
+          );
+        }
+      }
+    }
+
     const avatarError = profilePhotoPayloadError(avatar);
     if (avatarError) {
       return NextResponse.json({ error: avatarError }, { status: 400, headers: corsHeaders() });

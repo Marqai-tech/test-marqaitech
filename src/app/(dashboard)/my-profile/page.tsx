@@ -335,7 +335,9 @@ export default function MyProfilePage() {
     <div className="content-in">
       {/* Profile header */}
       <div className="pf-head">
-        <div className="pf-cover"><span className="chg" onClick={() => toast('Cover image is decorative', 'blue')}><Icon name="camera" size={12} />Change cover</span></div>
+        {/* HRMS_BUG_625 — the "Change cover" option is removed: the cover banner
+            is decorative and never had a real upload behind it. */}
+        <div className="pf-cover" />
         <div className="pf-body">
           <div style={{ position: 'relative' }}>
             <ProfileAvatarWidget

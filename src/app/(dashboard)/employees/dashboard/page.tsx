@@ -101,11 +101,28 @@ const STATUS_MAP: Record<string, string> = {
   inactive: 'Inactive',
 };
 
+// HRMS_BUG_478 — Date of Joining renders as dd/mm/yyyy everywhere. Date-only
+// ISO strings ('2026-11-30') are parsed as UTC by `new Date`, so the day and
+// month are taken straight from the string (no timezone off-by-one); every
+// other shape uses the local getters.
 function fmtDoj(iso: any): string {
   if (!iso) return '—';
+  const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[3]}/${m[2]}/${m[1]}`;
   const d = new Date(iso);
   if (isNaN(d.getTime())) return '—';
-  return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
+}
+
+// Parse a date WITHOUT timezone drift: date-only ISO strings ('YYYY-MM-DD',
+// how the API serialises DOB/DOJ) are treated as LOCAL calendar dates so
+// day/month math for anniversaries, birthdays and the trend is exact.
+function parseDate(v: any): Date | null {
+  if (!v) return null;
+  const m = String(v).match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const d = new Date(v);
+  return isNaN(d.getTime()) ? null : d;
 }
 
 function mapEmployee(e: any): any {
@@ -117,6 +134,12 @@ function mapEmployee(e: any): any {
   if (empStatus === 'probation') status = 'Probation';
   else if (empStatus === 'notice' || empStatus.includes('notice')) status = 'Notice';
   else if (empStatus === 'confirmed') status = 'Active';
+  // BUG_616/620 — Probation/Notice are employment STAGES, not statuses. The
+  // Directory keeps a separate stage filter fed by this field (Confirmed is
+  // the default stage for an active employee).
+  let stage = 'Confirmed';
+  if (status === 'Probation') stage = 'Probation';
+  else if (status === 'Notice') stage = 'Notice';
   let login = 'None';
   if (e.user && e.user.email) login = 'Active';
   else if (e.loginPending) login = 'None';
@@ -133,6 +156,7 @@ function mapEmployee(e: any): any {
     loc: e.branch?.name || '—',
     doj: fmtDoj(e.dateOfJoining),
     status,
+    stage,
     login,
     mgr,
     dna: computeDNA(e),
@@ -233,14 +257,29 @@ function mapRequest(r: any): any {
     if (f.includes('bankaccount') || f.includes('accountno') || f.includes('account_number') || f.includes('aadhaar')) {
       return val.length > 4 ? '••••' + val.slice(-4) : '••••';
     }
+    // HRMS_BUG_624 — embedded/base64 blobs (photo data URIs etc.) are never
+    // printed as text in any row.
+    if (val.startsWith('data:') || (val.length > 160 && /^[A-Za-z0-9+/=\r\n]+$/.test(val.slice(0, 120)))) {
+      return '(embedded data hidden)';
+    }
     return val;
   };
   const field = r.fieldName || r.category || '';
-  const oldVal = r.oldValue ? maskSensitive(String(r.oldValue), field) : '';
-  const newVal = r.newValue ? maskSensitive(String(r.newValue), field) : '';
-  let change = newVal;
-  if (oldVal && newVal) change = `${oldVal} → ${newVal}`;
-  else if (!newVal) change = r.reason || '—';
+  // HRMS_BUG_624 — a profile-photo update printed the whole file path / base64
+  // data-URI in the widget row. Photos are never shown as text: the row reads
+  // "Profile photo updated" plus a small thumbnail (or a View link).
+  const isPhotoField = /photo|avatar/i.test(field);
+  const rawNew = r.newValue ? String(r.newValue) : '';
+  const looksLikePhotoData = (v: string) =>
+    /^data:image[;,]/i.test(v) || /^data:[^,]{0,80};base64,/i.test(v) || /^\/?uploads\//i.test(v) || /\.(jpe?g|png|gif|webp)(\?|$)/i.test(v);
+  const photoUrl = isPhotoField && rawNew && looksLikePhotoData(rawNew) ? rawNew : null;
+  const oldVal = isPhotoField ? '' : r.oldValue ? maskSensitive(String(r.oldValue), field) : '';
+  const newVal = isPhotoField ? '' : r.newValue ? maskSensitive(String(r.newValue), field) : '';
+  let change = isPhotoField ? (rawNew ? 'Profile photo updated' : 'Profile photo removed') : newVal;
+  if (!isPhotoField) {
+    if (oldVal && newVal) change = `${oldVal} → ${newVal}`;
+    else if (!newVal) change = r.reason || '—';
+  }
   // BUG_249 fix: surface a readable field label (e.g. "Profile photo",
   // "Bank account no", "Branch") instead of the raw camelCase fieldName.
   const fieldLabel = readableField(r.fieldName);
@@ -253,6 +292,7 @@ function mapRequest(r: any): any {
     age: ageFromNow(r.createdAt),
     icon: requestIcon(r.category, r.fieldName),
     risk: isRiskSensitive(r.category, r.fieldName),
+    photoUrl,
     status: r.status,
     _raw: r,
   };
@@ -309,9 +349,9 @@ function buildEditLog(auditLogs: any[], employees: any[], requests: any[]): any[
   const out: any[] = [];
   const recent = [...employees]
     .sort((a, b) => {
-      const da = new Date(a._raw?.dateOfJoining || a._raw?.createdAt || 0).getTime();
-      const db = new Date(b._raw?.dateOfJoining || b._raw?.createdAt || 0).getTime();
-      return db - da;
+      const da = parseDate(a._raw?.dateOfJoining || a._raw?.createdAt)?.getTime() || 0;
+      const dbv = parseDate(b._raw?.dateOfJoining || b._raw?.createdAt)?.getTime() || 0;
+      return dbv - da;
     })
     .slice(0, 4);
   for (const e of recent) {
@@ -363,7 +403,7 @@ function buildPipeline(employees: any[]): any[] {
     { k: 'Confirmed', n: confirmed, c: '#16a34a', bg: '#f0fdf4', sub: 'Core workforce' },
     { k: 'Transfer', n: 0, c: '#0284c7', bg: '#f0f9ff', sub: 'In progress' },
     { k: 'Notice period', n: notice, c: '#ea580c', bg: '#fff7ed', sub: notice ? `${notice} serving notice` : 'None currently' },
-    { k: 'Exited', n: exited, c: '#dc2626', bg: '#fef2f2', sub: exited ? `${exited} separated` : 'No exits' },
+    { k: 'Exited', n: exited, c: '#dc2626', bg: '#fef2f2', sub: exited ? `${exited} separated (not in headcount)` : 'No exits' },
   ];
 }
 
@@ -389,9 +429,15 @@ function buildHeadcountTrend(employees: any[]): any {
     let hc = 0;
     let j = 0;
     for (const e of employees) {
-      const doj = e._raw?.dateOfJoining ? new Date(e._raw.dateOfJoining) : null;
-      if (doj && doj <= mEnd) hc += 1;
-      if (doj && doj.getMonth() === m.getMonth() && doj.getFullYear() === m.getFullYear()) j += 1;
+      const doj = parseDate(e._raw?.dateOfJoining);
+      // BUG_630 — the trend uses the SAME definition as the Total headcount
+      // KPI: current employees only (exited people are never counted — there
+      // is no exit date on the record to reconstruct historical headcount).
+      const exited =
+        e.status === 'Inactive' ||
+        ['terminated', 'resigned', 'inactive'].includes(String(e._raw?.status || '').toLowerCase());
+      if (doj && doj <= mEnd && !exited) hc += 1;
+      if (doj && doj.getMonth() === m.getMonth() && doj.getFullYear() === m.getFullYear() && !exited) j += 1;
     }
     headcount.push(hc);
     joins.push(j);
@@ -400,50 +446,57 @@ function buildHeadcountTrend(employees: any[]): any {
   return { months, headcount, joins, exits };
 }
 
-function buildUpcoming(employees: any[]): any {
+function buildUpcoming(employees: any[], events: any): any {
   const now = new Date();
-  // Probation endings: probation employees, estimate end = doj + 6 months
+  const WINDOW_DAYS = 30;
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  // Probation endings (BUG_621) — ONLY probation employees whose estimated end
+  // (DOJ + 6 months) falls inside the window or is already overdue. The widget
+  // used to list every probation employee, even people whose probation was not
+  // due yet.
   const probation = employees
     .filter((e) => e.status === 'Probation' && e._raw?.dateOfJoining)
     .map((e) => {
-      const doj = new Date(e._raw.dateOfJoining);
+      const doj = parseDate(e._raw.dateOfJoining);
       const end = new Date(doj);
       end.setMonth(end.getMonth() + 6);
-      const days = Math.round((end.getTime() - now.getTime()) / 86400000);
-      let when = end.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' });
-      if (days <= 0) when = 'Overdue';
-      else if (days <= 14) when = `${days}d left`;
-      return {
-        name: e.name,
-        meta: `${e.role} · ${Math.max(0, Math.round((now.getTime() - doj.getTime()) / (86400000 * 30)))} mo`,
-        when,
-      };
+      const days = Math.round((end.getTime() - startToday.getTime()) / 86400000);
+      return { e, end, days };
     })
-    .sort((a, b) => (a.when > b.when ? 1 : -1))
-    .slice(0, 4);
+    .filter((p) => p.days <= WINDOW_DAYS)
+    .sort((a, b) => a.days - b.days)
+    .slice(0, 6)
+    .map(({ e, end, days }) => ({
+      name: e.name,
+      photo: e.photo,
+      meta: `${e.role} · ${e.dept}`,
+      when: days < 0 ? 'Overdue' : days === 0 ? 'Today' : days <= 14 ? `${days}d left` : `${String(end.getDate()).padStart(2, '0')}/${String(end.getMonth() + 1).padStart(2, '0')}`,
+    }));
 
-  // Work anniversaries: next upcoming anniversary from dateOfJoining
-  const anniversaries = employees
-    .filter((e) => e._raw?.dateOfJoining)
-    .map((e) => {
-      const doj = new Date(e._raw.dateOfJoining);
-      let next = new Date(now.getFullYear(), doj.getMonth(), doj.getDate());
-      if (next < now) next = new Date(now.getFullYear() + 1, doj.getMonth(), doj.getDate());
-      const years = next.getFullYear() - doj.getFullYear();
-      const days = Math.round((next.getTime() - now.getTime()) / 86400000);
-      return {
-        name: e.name,
-        meta: `${years} year${years === 1 ? '' : 's'} · ${e.dept}`,
-        when: days <= 0 ? 'Today' : next.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }),
-        _days: days,
-      };
-    })
-    .sort((a, b) => a._days - b._days)
-    .slice(0, 4)
-    .map(({ name, meta, when }: any) => ({ name, meta, when }));
+  // Birthdays (BUG_622) — the client employee list has NO dateOfBirth, so the
+  // birthdays come from GET /api/employees/dashboard (computed from
+  // employees.dateOfBirth by DAY+MONTH within the next 30 days).
+  const birthdays: any[] = (Array.isArray(events?.birthdays) ? events.birthdays : [])
+    .slice(0, 6)
+    .map((b: any) => ({
+      name: b.name,
+      photo: null,
+      meta: `${b.designation && b.designation !== '—' ? `${b.designation} · ` : ''}${b.dept || ''}${b.turning ? ` · turns ${b.turning}` : ''}`,
+      when: b.daysUntil === 0 ? 'Today' : b.daysUntil <= 14 ? `${b.daysUntil}d` : b.date,
+    }));
 
-  // Birthdays: birthDate not on the employee record — empty
-  const birthdays: any[] = [];
+  // Work anniversaries (BUG_622) — completed years and the exact date come
+  // from the real dateOfJoining (server-computed, same 30-day window).
+  const anniversaries: any[] = (Array.isArray(events?.anniversaries) ? events.anniversaries : [])
+    .slice(0, 6)
+    .map((a: any) => ({
+      name: a.name,
+      photo: null,
+      meta: `${a.years} year${a.years === 1 ? '' : 's'} · ${a.dept || ''}`,
+      when: a.daysUntil === 0 ? 'Today' : a.daysUntil <= 14 ? `${a.daysUntil}d` : a.date,
+    }));
+
   return { probation, birthdays, anniversaries };
 }
 
@@ -591,6 +644,34 @@ function Donut({ data, size = 132 }: any) {
 // ─── OverviewTab ────────────────────────────────────────────────────────────
 function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, depts, sectionHealth, pipeline, upcoming }: any) {
   const [up, setUp] = useState('probation');
+  // BUG_623 — Profile health "Remind employees" actually SENDS the reminder:
+  // POST /api/employees/dashboard persists an in-app notification per employee
+  // (and attempts the email), then the toast confirms how many went out.
+  const [remindBusy, setRemindBusy] = useState(false);
+  const remindIncomplete = async () => {
+    if (remindBusy) return;
+    setRemindBusy(true);
+    try {
+      const res = await fetch(apiUrl('/api/employees/dashboard'), {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ action: 'remind-profile' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast(data?.error || 'Reminder could not be sent. Please try again.', 'red');
+        return;
+      }
+      const bits: string[] = [`${data.notified ?? 0} in-app notification(s)`, `${data.emailSent ?? 0} email(s) delivered`];
+      if (data.emailFailed) bits.push(`${data.emailFailed} email(s) failed`);
+      if (data.skipped) bits.push(`${data.skipped} skipped (no address/account)`);
+      toast(`Reminder sent to ${data.total ?? incomplete.length} employee(s) — ${bits.join(', ')}.`);
+    } catch {
+      toast('Network error — reminder not sent. Please try again.', 'red');
+    } finally {
+      setRemindBusy(false);
+    }
+  };
   const [reqs, setReqs] = useState<any[]>(requests);
   // Adjust local copy when the parent's requests prop changes — done at
   // render time (react.dev "adjusting state when a prop changes" pattern)
@@ -607,16 +688,22 @@ function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, 
   };
   const upList = upcoming[up === 'probation' ? 'probation' : up === 'bday' ? 'birthdays' : 'anniversaries'] || [];
 
-  const total = employees.length;
+  // BUG_630 — Total headcount counts only ACTIVE employees (Probation +
+  // Confirmed + Notice); exited employees are excluded so the lifecycle stages
+  // add up to the headline number.
+  const total = employees.filter((e: any) => e.status !== 'Inactive').length;
   const monthAgo = new Date();
   monthAgo.setMonth(monthAgo.getMonth() - 1);
   const newJoiners = employees.filter((e: any) => {
-    const doj = e._raw?.dateOfJoining ? new Date(e._raw.dateOfJoining) : null;
+    const doj = parseDate(e._raw?.dateOfJoining);
     return doj && doj >= monthAgo;
   });
   const incomplete = employees.filter((e: any) => dnaIncomplete(e.dna));
   const exited = employees.filter((e: any) => e.status === 'Inactive');
-  const attritionRate = total ? ((exited.length / total) * 100).toFixed(1) : '0.0';
+  // Attrition = exits / everyone who has ever been employed here (active +
+  // exited) — dividing by the active-only headcount understated it.
+  const everEmployed = total + exited.length;
+  const attritionRate = everEmployed ? ((exited.length / everEmployed) * 100).toFixed(1) : '0.0';
   const lastMonthCount = trend.headcount[trend.headcount.length - 2] || 0;
   const growthPct = lastMonthCount ? (((total - lastMonthCount) / lastMonthCount) * 100).toFixed(1) : '0.0';
 
@@ -775,15 +862,16 @@ function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, 
                 <b>{s.v}%</b>
               </div>
             ))}
+            {/* BUG_623 — real reminder delivery (notification + email) with a
+                confirmation that reports the counts, not a fake toast */}
             <button
               className="btn btn-soft sm"
               style={{ marginTop: 10, width: '100%', justifyContent: 'center' }}
-              onClick={() =>
-                toast(`Reminder sent to ${incomplete.length} employees to complete their profiles`)
-              }
+              disabled={remindBusy || incomplete.length === 0}
+              onClick={remindIncomplete}
             >
-              <Icon name="send" size={13} />
-              Remind {incomplete.length} employees
+              <Icon name={remindBusy ? 'refresh' : 'send'} size={13} />
+              {remindBusy ? 'Sending…' : `Remind ${incomplete.length} employees`}
             </button>
           </div>
         </div>
@@ -877,11 +965,27 @@ function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, 
                 <p>All caught up. No pending requests.</p>
               </div>
             )}
-            {reqs.map((r: any) => (
+            {reqs.slice(0, 8).map((r: any) => (
               <div className="req-item" key={r.id || r.name + r.type}>
-                <div className={'req-ic' + (r.risk ? ' risk' : '')}>
-                  <Icon name={r.icon} size={15} />
-                </div>
+                {/* BUG_624 — photo updates show a small clickable thumbnail,
+                    never the file path / base64 string */}
+                {r.photoUrl ? (
+                  <a
+                    className="req-thumb"
+                    href={r.photoUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    title="View photo"
+                    onClick={(ev: any) => ev.stopPropagation()}
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={r.photoUrl} alt="" />
+                  </a>
+                ) : (
+                  <div className={'req-ic' + (r.risk ? ' risk' : '')}>
+                    <Icon name={r.icon} size={15} />
+                  </div>
+                )}
                 <div className="t">
                   <b>{r.name}</b>
                   <span className="ty">{r.type}</span>
@@ -1039,23 +1143,50 @@ function PasswordCell({ password, toast, onUpdate }: { password: string | null; 
 // ─── DirectoryTab ──────────────────────────────────────────────────────────
 function DirectoryTab({ openEmp, openPw, toast, go, employees, onSaved }: any) {
   const [q, setQ] = useState('');
-  const [f, setF] = useState('All');
+  // BUG_616/620 — Status (Active / Inactive) is separated from the employment
+  // STAGE (Probation / Confirmed / Notice) and from the Incomplete / No-login
+  // flags, exactly per spec. Probation is no longer a status chip.
+  const [f, setF] = useState('All');       // Status
+  const [stg, setStg] = useState('All');   // Employment stage
+  const [flag, setFlag] = useState('All'); // Flags
   const [view, setView] = useState('table');
+  // BUG_619 — the directory used to render at a different size after every
+  // refresh. The density/view choice is now STORED (localStorage) and applied
+  // on load, so the table is the same size every time.
+  const [density, setDensity] = useState('comfortable');
   const [sel, setSel] = useState<any[]>([]);
   // BUG_534/BUG_535 — bulk password generation now really calls the API
   const [bulkBusy, setBulkBusy] = useState(false);
-  const filters = ['All', 'Active', 'Probation', 'Notice', 'Inactive', 'Incomplete', 'No login'];
+  const statusFilters = ['All', 'Active', 'Inactive'];
+  const stageFilters = ['All', 'Probation', 'Confirmed', 'Notice'];
+  const flagFilters = ['All', 'Incomplete', 'No login'];
 
-  function match(e: any, k: string) {
-    if (k === 'All') return true;
-    if (k === 'Incomplete') return dnaIncomplete(e.dna);
-    if (k === 'No login') return e.login === 'None' || e.login === 'Expired';
-    return e.status === k;
+  useEffect(() => {
+    try {
+      const d = localStorage.getItem('emp_dir_density');
+      if (d === 'compact' || d === 'comfortable') setDensity(d);
+      const v = localStorage.getItem('emp_dir_view');
+      if (v === 'cards' || v === 'table') setView(v);
+    } catch { /* storage unavailable */ }
+  }, []);
+  const storePref = (key: string, value: string) => {
+    try { localStorage.setItem(key, value); } catch { /* storage unavailable */ }
+  };
+
+  function match(e: any, statusK: string, stageK: string, flagK: string) {
+    if (statusK !== 'All' && e.status !== statusK) return false;
+    if (stageK !== 'All' && e.stage !== stageK) return false;
+    if (flagK === 'Incomplete' && !dnaIncomplete(e.dna)) return false;
+    if (flagK === 'No login' && !(e.login === 'None' || e.login === 'Expired')) return false;
+    return true;
   }
-  const count = (k: string) => employees.filter((e: any) => match(e, k)).length;
+  // Chip counts apply the OTHER filter groups, so each group shows how many
+  // rows its selection would yield together with the active filters.
+  const countFor = (group: 'status' | 'stage' | 'flag', k: string) =>
+    employees.filter((e: any) => match(e, group === 'status' ? k : f, group === 'stage' ? k : stg, group === 'flag' ? k : flag)).length;
   const list = employees.filter(
     (e: any) =>
-      match(e, f) &&
+      match(e, f, stg, flag) &&
       (e.name + e.id + e.role + e.dept).toLowerCase().includes(q.toLowerCase()),
   );
   const all = list.length > 0 && list.every((e: any) => sel.includes(e.id));
@@ -1093,18 +1224,47 @@ function DirectoryTab({ openEmp, openPw, toast, go, employees, onSaved }: any) {
           />
         </div>
         <div className="chips">
-          {filters.map((k) => (
-            <button key={k} className={'chip' + (f === k ? ' on' : '')} onClick={() => setF(k)}>
+          <span className="chip-lbl">Status</span>
+          {statusFilters.map((k) => (
+            <button key={'s' + k} className={'chip' + (f === k ? ' on' : '')} onClick={() => setF(k)}>
               {k}
-              <em>{count(k)}</em>
+              <em>{countFor('status', k)}</em>
+            </button>
+          ))}
+          <span className="chip-lbl">Stage</span>
+          {stageFilters.map((k) => (
+            <button key={'g' + k} className={'chip' + (stg === k ? ' on' : '')} onClick={() => setStg(k)}>
+              {k}
+              <em>{countFor('stage', k)}</em>
+            </button>
+          ))}
+          <span className="chip-lbl">Flags</span>
+          {flagFilters.map((k) => (
+            <button key={'f' + k} className={'chip' + (flag === k ? ' on' : '')} onClick={() => setFlag(k)}>
+              {k}
+              <em>{countFor('flag', k)}</em>
             </button>
           ))}
         </div>
+        {/* BUG_619 — persisted density so the directory renders the same size
+            on every load (comfortable / compact) */}
+        <button
+          className={'btn sm' + (density === 'compact' ? ' btn-soft' : '')}
+          title="Row density (remembered on this device)"
+          onClick={() => {
+            const v = density === 'compact' ? 'comfortable' : 'compact';
+            setDensity(v);
+            storePref('emp_dir_density', v);
+          }}
+        >
+          <Icon name="sliders" size={13} />
+          {density === 'compact' ? 'Compact' : 'Comfortable'}
+        </button>
         <div className="view-t">
-          <button className={view === 'table' ? 'on' : ''} onClick={() => setView('table')}>
+          <button className={view === 'table' ? 'on' : ''} onClick={() => { setView('table'); storePref('emp_dir_view', 'table'); }}>
             <Icon name="list" />
           </button>
-          <button className={view === 'cards' ? 'on' : ''} onClick={() => setView('cards')}>
+          <button className={view === 'cards' ? 'on' : ''} onClick={() => { setView('cards'); storePref('emp_dir_view', 'cards'); }}>
             <Icon name="grid" />
           </button>
         </div>
@@ -1186,7 +1346,7 @@ function DirectoryTab({ openEmp, openPw, toast, go, employees, onSaved }: any) {
         </div>
       )}
       {view === 'table' ? (
-        <table className="tbl">
+        <table className={'tbl' + (density === 'compact' ? ' tbl-compact' : '')}>
           <thead>
             <tr>
               <th style={{ width: 36 }}>
@@ -1650,7 +1810,7 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved, autoOpenPw }: an
 }
 
 // ─── Dashboard ──────────────────────────────────────────────────────────────
-function Dashboard({ go, toast, policy, employees, requests, editLog, onSaved }: any) {
+function Dashboard({ go, toast, policy, employees, requests, editLog, events, canSettings, onSaved }: any) {
   const [tab, setTab] = useState('overview');
   const [emp, setEmp] = useState<any>(null);
   // Directory password fix — when the Directory's key icon is used the drawer
@@ -1662,10 +1822,13 @@ function Dashboard({ go, toast, policy, employees, requests, editLog, onSaved }:
   };
 
   const trend = buildHeadcountTrend(employees);
-  const depts = buildDepts(employees);
+  // BUG_630 — the department split (and the donut total) covers the ACTIVE
+  // workforce, matching the Total headcount definition.
+  const activeEmployees = employees.filter((e: any) => e.status !== 'Inactive');
+  const depts = buildDepts(activeEmployees);
   const sectionHealth = buildSectionHealth(employees);
   const pipeline = buildPipeline(employees);
-  const upcoming = buildUpcoming(employees);
+  const upcoming = buildUpcoming(employees, events);
 
   return (
     <div>
@@ -1674,11 +1837,16 @@ function Dashboard({ go, toast, policy, employees, requests, editLog, onSaved }:
         <div>
           <h2>Employee Dashboard</h2>
           <p>
-            {employees.length} employees · {requests.length} profile updates waiting for review
+            {/* BUG_630 — real active headcount from the server counts (the
+                client list is capped at 100 rows per page) */}
+            {events?.counts?.active != null ? events.counts.active : employees.filter((e: any) => e.status !== 'Inactive').length} active
+            employees · {requests.length} profile updates waiting for review
           </p>
         </div>
         <div className="acts">
-          <Configuring />
+          {/* BUG_618 — the gear next to Employee Reports opens Employee
+              Settings and only renders for roles with settings permission */}
+          {canSettings && <Configuring title="Employee settings" onClick={() => go('settings')} />}
           <button className="btn" onClick={() => go('reports')}>
             <Icon name="file" size={15} />
             Employee Reports
@@ -1736,30 +1904,79 @@ export default function EmployeeDashboardPage() {
   const [employees, setEmployees] = useState<any[]>([]);
   const [requests, setRequests] = useState<any[]>([]);
   const [editLog, setEditLog] = useState<any[]>([]);
+  const [events, setEvents] = useState<any>(null);
   // BUG_534 — bumped after credential assignment so the directory re-fetches
   // and the Login column reflects the new account state immediately.
   const [refreshKey, setRefreshKey] = useState(0);
+  // BUG_618 — only roles with Employee Settings permission see the gear
+  const [canSettings, setCanSettings] = useState(false);
+  useEffect(() => {
+    try {
+      const st = JSON.parse(localStorage.getItem('tb_company_ctx_v3') || '{}')?.state;
+      const role = String(st?.role || '').toLowerCase();
+      setCanSettings(['super_admin', 'tenant_admin', 'ceo', 'admin'].includes(role));
+    } catch {
+      setCanSettings(false);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
         const headers = getAuthHeaders();
-        const [empRes, reqRes, logRes, credRes] = await Promise.all([
-          fetch(apiUrl('/api/employees?limit=100'), { headers }),
-          fetch(apiUrl('/api/employees/update-requests?scope=all&limit=8'), { headers }),
+        const [reqRes, logRes, credRes, dashRes] = await Promise.all([
+          // BUG_624 — pull more than the widget shows so the pill reports the
+          // REAL pending count (the widget renders the first 8).
+          fetch(apiUrl('/api/employees/update-requests?scope=all&status=pending&limit=50'), { headers }),
           fetch(apiUrl('/api/super-admin/audit-logs?module=employees&limit=8'), { headers }).catch(() => null),
           // Directory "view password" — the credentials route is HR/admin-gated
           // and returns the plaintext mirror (User.displayPassword) per employee.
           fetch(apiUrl('/api/employees/credentials?limit=100'), { headers }).catch(() => null),
+          // BUG_621/622/623/630 — dashboard widget data: counts, birthdays,
+          // anniversaries, probation endings due within the window.
+          fetch(apiUrl('/api/employees/dashboard'), { headers }).catch(() => null),
         ]);
 
-        const empJson = empRes.ok ? await empRes.json().catch(() => ({})) : {};
+        // BUG_630 — fetch EVERY page of the employee list so the overview
+        // numbers are computed from the whole company, not just the first 100
+        // rows the list API returns.
+        const empFirst = await fetch(apiUrl('/api/employees?limit=100&page=1'), { headers })
+          .then((r) => (r.ok ? r.json().catch(() => null) : null))
+          .catch(() => null);
+        const firstList: any[] = Array.isArray(empFirst?.employees) ? empFirst.employees : [];
+        const totalRows: number = Number(empFirst?.pagination?.total ?? firstList.length) || firstList.length;
+        const pageCount = Math.max(1, Math.ceil(totalRows / 100));
+        const restJson = pageCount > 1
+          ? await Promise.all(
+              Array.from({ length: pageCount - 1 }, (_, i) =>
+                fetch(apiUrl(`/api/employees?limit=100&page=${i + 2}`), { headers })
+                  .then((r) => (r.ok ? r.json().catch(() => null) : null))
+                  .catch(() => null),
+              ),
+            )
+          : [];
+        // de-dupe by row id (rows can move between pages mid-scroll)
+        const seenIds = new Set<string>();
+        const allEmployeeRows = [...firstList, ...restJson.flatMap((j: any) => (Array.isArray(j?.employees) ? j.employees : []))].filter((e: any) => {
+          const k = String(e?.id ?? '');
+          if (k && seenIds.has(k)) return false;
+          if (k) seenIds.add(k);
+          return true;
+        });
+
+        const empJson = { employees: allEmployeeRows };
         const reqJson = reqRes.ok ? await reqRes.json().catch(() => ({})) : {};
         let auditLogs: any[] = [];
         if (logRes && logRes.ok) {
           const logJson = await logRes.json().catch(() => ({}));
           auditLogs = Array.isArray(logJson.logs) ? logJson.logs : [];
+        }
+        // BUG_621/622 — server-computed coming-up events (null on failure: the
+        // widgets then fall back to DOJ-derived data and empty birthdays).
+        let dashEvents: any = null;
+        if (dashRes && dashRes.ok) {
+          dashEvents = await dashRes.json().catch(() => null);
         }
         // passwordByDbId: Employee row id -> the current plaintext password the
         // employee logs in with (null/absent when no credential was issued yet).
@@ -1789,6 +2006,7 @@ export default function EmployeeDashboardPage() {
         setEmployees(empList);
         setRequests(reqList);
         setEditLog(logList);
+        setEvents(dashEvents);
       } catch (err) {
         // Network / auth failure — render with empty state rather than crash.
         console.error('[employee-dashboard] fetch failed', err);
@@ -1833,6 +2051,8 @@ export default function EmployeeDashboardPage() {
       employees={employees}
       requests={requests}
       editLog={editLog}
+      events={events}
+      canSettings={canSettings}
       onSaved={() => setRefreshKey((k: number) => k + 1)}
     />
   );

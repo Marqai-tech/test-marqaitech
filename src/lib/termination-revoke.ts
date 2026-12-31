@@ -41,6 +41,20 @@ export function canRevokeTermination(row: RevocableTerminationRow, now: Date = n
 }
 
 /**
+ * BUG_614 — Revoke / Reinstate of a termination that has ALREADY taken effect.
+ * The row reached 'completed' (the termination date arrived and the exit
+ * finalization ran: employee → terminated, lifecycle exited, portal access
+ * removed). Management approval — HR / admin directly, or through the
+ * employee's APPROVED revocation request — reinstates the employee: the SAME
+ * employee ID keeps its history, the status goes back to Active, portal access
+ * is restored and every step is logged. Rejected / already-revoked rows stay
+ * terminal.
+ */
+export function canReinstateTermination(row: RevocableTerminationRow, _now: Date = new Date()): boolean {
+  return String(row.status || '').toLowerCase() === 'completed';
+}
+
+/**
  * HRMS_BUG_298 — the EMPLOYEE's own revocation request (ask HR to revoke).
  * Narrower than `canRevokeTermination`: the termination must already be
  * APPROVED (or processing) but not yet effective. A pending request is still

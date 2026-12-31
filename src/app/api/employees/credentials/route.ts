@@ -1144,6 +1144,37 @@ export async function POST(request: Request) {
           }).catch(() => null);
         }
 
+        // ─── BUG_535 — persist an in-app notification for the employee ───
+        // "Save & notify" must leave a durable record, not only fire an email:
+        // a Notification row lands in the employee's bell (title/message state
+        // whether the email was actually delivered). Best-effort.
+        try {
+          let notifTenantId = rulesTenantId || '';
+          if (!notifTenantId) {
+            const tRow = await db.tenant.findFirst({ select: { id: true } }).catch(() => null);
+            notifTenantId = tRow?.id || '';
+          }
+          if (targetUserId && notifTenantId) {
+            await db.notification.create({
+              data: {
+                tenantId: notifTenantId,
+                userId: targetUserId,
+                title: 'Your login credentials were updated',
+                message: notifyEmail
+                  ? (emailSent
+                    ? `Your HRMS login password was set by HR and emailed to ${emailTarget}. Username: ${usernameFor(empCode, loginEmail)}.`
+                    : `Your HRMS login password was set by HR. Username: ${usernameFor(empCode, loginEmail)}. The credentials email could not be delivered — please contact HR.`)
+                  : `Your HRMS login password was set by HR. Username: ${usernameFor(empCode, loginEmail)}.`,
+                type: emailSent || !notifyEmail ? 'success' : 'warning',
+                category: 'system',
+                link: '/login',
+                isRead: false,
+                isEmailSent: notifyEmail ? emailSent : false,
+              },
+            }).catch(() => null);
+          }
+        } catch { /* notification is best-effort */ }
+
         // ─── BUG_534: audit the password assignment ───
         // 'Password assigned for <employeeName> (<code>) by <admin>' — the
         // plaintext password is NEVER written to the audit log.
@@ -1268,6 +1299,34 @@ export async function POST(request: Request) {
                   },
                 }).catch(() => null);
               }
+
+              // BUG_535 — in-app notification on the linked-account path too
+              try {
+                let notifTenantId = rulesTenantId || '';
+                if (!notifTenantId) {
+                  const tRow = await db.tenant.findFirst({ select: { id: true } }).catch(() => null);
+                  notifTenantId = tRow?.id || '';
+                }
+                if (notifTenantId) {
+                  await db.notification.create({
+                    data: {
+                      tenantId: notifTenantId,
+                      userId: existingUser.id,
+                      title: 'Your login credentials were updated',
+                      message: notifyEmail
+                        ? (emailSent
+                          ? `Your HRMS login password was set by HR and emailed to ${emailTarget}. Username: ${usernameFor(empCode, loginEmail)}.`
+                          : `Your HRMS login password was set by HR. Username: ${usernameFor(empCode, loginEmail)}. The credentials email could not be delivered — please contact HR.`)
+                        : `Your HRMS login password was set by HR. Username: ${usernameFor(empCode, loginEmail)}.`,
+                      type: emailSent || !notifyEmail ? 'success' : 'warning',
+                      category: 'system',
+                      link: '/login',
+                      isRead: false,
+                      isEmailSent: notifyEmail ? emailSent : false,
+                    },
+                  }).catch(() => null);
+                }
+              } catch { /* notification is best-effort */ }
 
               results.push({
                 employeeId: empCode,

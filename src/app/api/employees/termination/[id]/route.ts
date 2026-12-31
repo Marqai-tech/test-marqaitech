@@ -14,7 +14,7 @@ import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
 /* BUG_310 — readable running request numbers (TERM-001 …) for legacy rows */
 import { nextRequestNumber } from '@/lib/request-numbering';
 /* termination: remove Last Working Day field + revoke flow — shared revocable rule + HR/admin audience */
-import { canRevokeTermination, canRequestTerminationRevocation, roleCanRevokeTermination } from '@/lib/termination-revoke';
+import { canRevokeTermination, canRequestTerminationRevocation, canReinstateTermination, roleCanRevokeTermination } from '@/lib/termination-revoke';
 import { canEditEmployeeRecords } from '@/lib/roleAccess';
 
 const headers = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET, PATCH, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization' };
@@ -91,9 +91,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
       approvalHistory: Array.isArray(row.approvalHistory) ? row.approvalHistory : [],
       approvalTiers: Array.isArray(row.approvalTiers) ? row.approvalTiers : [],
       // HRMS_BUG_298 — the employee's revocation request (if any) and whether the
-      // viewer may raise one (own record, approved but not yet effective, nothing pending).
+      // viewer may raise one (own record, approved but not yet effective OR already
+      // completed — BUG_614 reinstate — nothing pending).
       revokeRequest: pj(row.revokeRequest) as { status?: string; reason?: string; requestedAt?: string; decidedAt?: string; decisionReason?: string } | null,
-      canRequestRevoke: isOwn && String((pj(row.revokeRequest) as { status?: string } | null)?.status || '') !== 'pending' && canRequestTerminationRevocation(row, new Date()),
+      canRequestRevoke: isOwn && String((pj(row.revokeRequest) as { status?: string } | null)?.status || '') !== 'pending' && (canRequestTerminationRevocation(row, new Date()) || canReinstateTermination(row, new Date())),
       employee: { name: `${row.empFirstName || ''} ${row.empLastName || ''}`.trim(), employeeId: row.empCode || null, department: row.deptName || null, designation: row.desgTitle || null },
     },
     hrContact: hrContact ? { name: hrContact.name || 'HR', email: hrContact.email || null } : null,
@@ -332,9 +333,9 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   if (action === 'request_revoke') {
     const own = Boolean(row.employeeUserId) && String(row.employeeUserId) === String(userId);
     if (!own) return NextResponse.json({ error: 'You can only request revocation of your own termination.' }, { status: 403, headers });
-    if (!canRequestTerminationRevocation(row, now)) {
+    if (!canRequestTerminationRevocation(row, now) && !canReinstateTermination(row, now)) {
       const st = String(row.status || '').toLowerCase();
-      const terminal = ['rejected', 'revoked', 'completed'].includes(st);
+      const terminal = ['rejected', 'revoked'].includes(st);
       const msg = terminal ? `This request is already ${row.status}.`
         : st === 'pending' ? 'The termination is not approved yet — HR or the approvers can still reject it.'
         : 'Termination already effective — it can no longer be revoked.';
@@ -345,7 +346,9 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     const reason = sanitizeMultiLineText(body.reason, 2000);
     if (!reason) return NextResponse.json({ error: 'Please state why the termination should be revoked.' }, { status: 400, headers });
     const revokeRequest = { status: 'pending', reason, requestedById: userId, requestedAt: now.toISOString() };
-    const updated = await db.$executeRawUnsafe(`UPDATE "Termination" SET "revokeRequest"=$1::jsonb,"updatedAt"=NOW() WHERE "id"=$2 AND "status" IN ('approved','processing')`, JSON.stringify(revokeRequest), id);
+    /* BUG_614 — completed terminations are reinstate-eligible: the employee may
+       ask management to revoke an already-effective termination as well. */
+    const updated = await db.$executeRawUnsafe(`UPDATE "Termination" SET "revokeRequest"=$1::jsonb,"updatedAt"=NOW() WHERE "id"=$2 AND "status" IN ('approved','processing','completed')`, JSON.stringify(revokeRequest), id);
     if (!updated) return NextResponse.json({ error: 'Termination already effective or not approved yet' }, { status: 400, headers });
     try { await db.auditLog.create({ data: { userId, action: 'REQUEST_REVOKE_TERMINATION', module: 'employees', details: `Employee requested revocation of termination ${requestNo}: ${reason}` } }); } catch {}
     try { await writeAuditLog(db, { userId, action: 'termination_revoke_requested', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, reason }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: String(row.status || 'pending'), reason, approvalStatus: String(row.status || 'pending') }); } catch {}
@@ -373,7 +376,9 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       return NextResponse.json({ success: true, action: 'revoke_request_rejected', status: row.status, revokeRequest: decided }, { headers });
     }
     // approve → the regular 'revoke' below performs it (status 'revoked', history, audit, notifications)
-    if (!canRequestTerminationRevocation(row, now)) return NextResponse.json({ error: 'Termination already effective — the request can no longer be approved.' }, { status: 400, headers });
+    /* BUG_614 — an already-effective (completed) termination is reinstated when
+       management approves the employee's revocation request. */
+    if (!canRequestTerminationRevocation(row, now) && !canReinstateTermination(row, now)) return NextResponse.json({ error: 'Termination already effective — the request can no longer be approved.' }, { status: 400, headers });
     revokeViaRequest = { reason: req.reason || null, requestedAt: req.requestedAt || null, requestedById: req.requestedById || null };
   }
   /* HRMS_BUG_298 — 'revoke' also runs when HR approves the employee's revocation request
@@ -382,7 +387,14 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
   if (action === 'revoke' || revokeViaRequest) {
     const reason = revokeViaRequest ? revokeViaRequest.reason : (body.reason ? sanitizeMultiLineText(body.reason, 2000) : null);
     const status = String(row.status || '').toLowerCase();
-    if (!canRevokeTermination(row, now)) {
+    /* BUG_614 — Revoke / Reinstate: a COMPLETED termination (already effective —
+       the exit finalization ran, employee terminated, portal access removed) is
+       still revocable when management approves: HR / admin directly, or via the
+       employee's APPROVED revocation request. The employee record is restored
+       below (status Active, same employee ID, login reactivated), all logged. */
+    const reinstate = status === 'completed';
+    const actorHrOrAdmin = canEditEmployeeRecords(role) || roleCanRevokeTermination(role);
+    if (!canRevokeTermination(row, now) && !(reinstate && (revokeViaRequest || actorHrOrAdmin))) {
       const terminal = ['rejected', 'revoked', 'completed'].includes(status);
       return NextResponse.json({ error: terminal ? `This request is already ${row.status}.` : 'Termination already effective' }, { status: 400, headers });
     }
@@ -408,9 +420,28 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       revokeSql += `,"revokeRequest"=$3::jsonb`;
       revokeParams.push(JSON.stringify({ ...revokeViaRequest, status: 'approved', decidedById: userId, decidedByName: byName || null, decidedAt: now.toISOString() }));
     }
-    revokeSql += ` WHERE "id"=$2 AND "status" IN ('pending','approved','processing')`;
+    revokeSql += reinstate
+      ? ` WHERE "id"=$2 AND "status" = 'completed'`
+      : ` WHERE "id"=$2 AND "status" IN ('pending','approved','processing')`;
     const updated = await db.$executeRawUnsafe(revokeSql, ...revokeParams);
     if (!updated) return NextResponse.json({ error: 'Termination already effective' }, { status: 400, headers });
+    /* BUG_614 — the termination had ALREADY taken effect: restore the employee
+       to Active with portal access (same employee ID, full history kept):
+         • Employee.status / employeeStatus → 'active', lifecycleStatus → 'active'
+         • the deactivated login (User.status) is re-activated + the exit-access
+           registry entry cleared so the session checks pass again
+         • a lifecycle-history row (active ← exited) and a structured audit
+           entry record the reinstatement */
+    if (reinstate) {
+      try { await db.$executeRawUnsafe(`UPDATE "Employee" SET "status"='active',"employeeStatus"='active',"lifecycleStatus"='active',"updatedAt"=NOW() WHERE "id"=$1`, row.employeeId); } catch (e) { console.warn('[Termination reinstate] employee restore failed (non-fatal):', e instanceof Error ? e.message : e); }
+      if (row.employeeUserId) {
+        try { await db.$executeRawUnsafe(`UPDATE "User" SET "status"='active',"updatedAt"=NOW() WHERE "id"=$1`, row.employeeUserId); } catch {}
+        try { const { invalidateMeCacheForUser } = await import('@/lib/me-response-cache'); invalidateMeCacheForUser(String(row.employeeUserId)); } catch { /* cache is best-effort */ }
+        try { const { clearAccountDeactivation } = await import('@/lib/exit-access'); clearAccountDeactivation(String(row.employeeUserId)); } catch { /* registry is best-effort */ }
+      }
+      try { await db.employeeLifecycleHistory.create({ data: { employeeId: row.employeeId, status: 'active', fromStatus: String(row.empLifecycleStatus || 'exited'), reason: 'Termination revoked / reinstated', remarks: `Termination ${requestNo} revoked — employee reinstated (same employee ID, portal access restored)`, actorUserId: userId } }); } catch {}
+      try { await writeAuditLog(db, { userId, action: 'termination_reinstated', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, reason, reinstated: true, ...(revokeViaRequest ? { via: 'employee_revoke_request' } : {}) }), targetEmployeeId: row.employeeId, oldValue: 'completed', newValue: 'revoked', reason, approvalStatus: 'revoked' }); } catch {}
+    }
     try { await db.auditLog.create({ data: { userId, action: 'REVOKE_TERMINATION_REQUEST', module: 'employees', details: revokeViaRequest ? `Approved the employee's revocation request and revoked termination ${requestNo}${reason ? `: ${reason}` : ''}` : `Revoked termination ${requestNo}${reason ? `: ${reason}` : ''}` } }); } catch {}
     try { await writeAuditLog(db, { userId, action: 'termination_revoked', module: 'employees', details: JSON.stringify({ terminationId: id, requestNo, employeeId: row.employeeId, reason, revokedBy: isRequester ? 'requester' : isReportingManager ? 'reporting_manager' : 'hr_admin', ...(revokeViaRequest ? { via: 'employee_revoke_request' } : {}) }), targetEmployeeId: row.employeeId, oldValue: String(row.status || 'pending'), newValue: 'revoked', reason, approvalStatus: 'revoked' }); } catch {}
     /* Terminations carry their own tier snapshot and normally have no engine ApprovalRequest
@@ -425,11 +456,14 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
       }
     } catch { /* no engine request — nothing to close */ }
     /* fan-out after the response; the actor is not notified about their own action */
-    const revokedMsg = revokeViaRequest
-      ? `Termination request ${requestNo} was revoked on the employee's request (approved by ${byName || 'HR'}${reason ? `. Reason: ${reason}` : ''}). No further action is required.`
-      : `Termination request ${requestNo} was revoked by ${byName || 'the requester'}${reason ? `. Reason: ${reason}` : ''}. No further action is required.`;
-    await runAfterResponse(() => notifyDecision('Termination Request Revoked', revokedMsg, 'info', userId));
-    return NextResponse.json({ success: true, action: 'revoked', status: 'revoked', ...(revokeViaRequest ? { via: 'employee_revoke_request' } : {}) }, { headers });
+    const reinstatedMsg = `Termination ${requestNo} was revoked — the employee has been REINSTATED (status Active, same employee ID, portal access restored).${reason ? ` Reason: ${reason}.` : ''}`;
+    const revokedMsg = reinstate
+      ? reinstatedMsg
+      : revokeViaRequest
+        ? `Termination request ${requestNo} was revoked on the employee's request (approved by ${byName || 'HR'}${reason ? `. Reason: ${reason}` : ''}). No further action is required.`
+        : `Termination request ${requestNo} was revoked by ${byName || 'the requester'}${reason ? `. Reason: ${reason}` : ''}. No further action is required.`;
+    await runAfterResponse(() => notifyDecision(reinstate ? 'Termination Revoked — Employee Reinstated' : 'Termination Request Revoked', revokedMsg, 'info', userId));
+    return NextResponse.json({ success: true, action: 'revoked', status: 'revoked', reinstated: reinstate, ...(revokeViaRequest ? { via: 'employee_revoke_request' } : {}) }, { headers });
   }
   if (action === 'reject') {
     const reason = sanitizeMultiLineText(body.rejectionReason, 2000); if (!reason) return NextResponse.json({ error: 'Rejection reason is required.' }, { status: 400, headers });

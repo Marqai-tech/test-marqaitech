@@ -136,7 +136,7 @@ const WIZARD_SECTIONS: WizardSectionDef[] = [
   { key: 'address',    name: 'Address',         icon: 'building',  hint: 'Permanent and present address plus your contact numbers.' },
   { key: 'bank',       name: 'Bank',            icon: 'file',      hint: 'Salary account — the account name must match your PAN.' },
   { key: 'emergency',  name: 'Emergency',       icon: 'phone',     hint: 'Who we should reach in an emergency. At least one contact.' },
-  { key: 'family',     name: 'Family',          icon: 'users',     hint: 'Dependents for records and benefits.' },
+  { key: 'family',     name: 'Family & Dependants', icon: 'users', hint: 'Dependants for records and benefits. Leave blank if you have none.' },
   { key: 'overseas',   name: 'Overseas',        icon: 'globe',     hint: 'Passport, visa and work permit — fill only if applicable.', optional: true },
   { key: 'experience', name: 'Experience',      icon: 'briefcase', hint: 'Previous employers and education qualifications.' },
   { key: 'documents',  name: 'Documents',       icon: 'upload',    hint: 'Upload your proofs — PAN, Aadhaar, certificates, photos.' },
@@ -260,25 +260,35 @@ interface InvitationResponse {
 }
 
 // ─── Helper: format date ──────────────────────────────────────────────────
+// Strict dd/mm/yyyy everywhere in the portal (QA requirement): the old
+// toLocaleDateString renders "15 Dec 2026", the bug sheet expects "15/12/2026".
+// Rendered from the LOCAL date parts (never a UTC round-trip) so a date-only
+// value like '2026-12-15' cannot shift a day in negative UTC offsets.
+function fmtDateParts(dt: Date): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(dt.getDate())}/${p(dt.getMonth() + 1)}/${dt.getFullYear()}`;
+}
 function fmtDate(d: string | null | undefined): string {
   if (!d) return '—';
   const dt = new Date(d);
   if (isNaN(dt.getTime())) return String(d);
-  return dt.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+  return fmtDateParts(dt);
 }
 function fmtDateTime(d: string | null | undefined): string {
   if (!d) return '—';
   const dt = new Date(d);
   if (isNaN(dt.getTime())) return String(d);
-  return dt.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const p = (n: number) => String(n).padStart(2, '0');
+  const h24 = dt.getHours();
+  const h12 = h24 % 12 || 12;
+  return `${fmtDateParts(dt)}, ${p(h12)}:${p(dt.getMinutes())} ${h24 >= 12 ? 'pm' : 'am'}`;
 }
 // BUG_302 — strict dd/mm/yyyy renderer for the read-only section details.
 function fmtDateDMY(d: string | null | undefined): string {
   if (!d) return '—';
   const dt = new Date(d);
   if (isNaN(dt.getTime())) return String(d);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${p(dt.getDate())}/${p(dt.getMonth() + 1)}/${dt.getFullYear()}`;
+  return fmtDateParts(dt);
 }
 // BUG_302 — formatted mobile for the read-only details (+91 XXXXX XXXXX).
 function formatMobileValue(v: unknown): string {
@@ -752,12 +762,16 @@ function SubmittedScreen({
     data: Record<string, unknown> | null;
   };
   const rows: SubmittedRow[] = (() => {
-    const sectionNameFor = (key: string) => WIZARD_SECTIONS.find(w => w.key === key)?.name || key;
+    // The wizard's display names win (they carry the current wording, e.g.
+    // "Family & Dependants"); stored rows from older saves keep their label
+    // for keys the wizard no longer knows.
+    const sectionNameFor = (key: string, fallback?: string | null) =>
+      WIZARD_SECTIONS.find(w => w.key === key)?.name || fallback || key;
     const byKey = new Map<string, SubmittedRow>();
     for (const r of sectionRows) {
       byKey.set(r.sectionKey, {
         sectionKey: r.sectionKey,
-        sectionName: r.sectionName || sectionNameFor(r.sectionKey),
+        sectionName: sectionNameFor(r.sectionKey, r.sectionName),
         status: r.status,
         remarks: r.remarks || null,
         submittedAt: r.submittedAt || null,
@@ -770,7 +784,7 @@ function SubmittedScreen({
       if (byKey.has(s.sectionKey)) continue;
       byKey.set(s.sectionKey, {
         sectionKey: s.sectionKey,
-        sectionName: s.sectionName || sectionNameFor(s.sectionKey),
+        sectionName: sectionNameFor(s.sectionKey, s.sectionName),
         status: (s.status as SectionStatus) || 'not_started',
         remarks: s.remarks || null,
         submittedAt: s.submittedAt || null,
@@ -905,13 +919,25 @@ function SubmittedScreen({
 // Keys rendered as dates (dd/mm/yyyy) and phone numbers (formatted mobile).
 const DATE_VALUE_KEYS = new Set(['dob', 'dateofbirth', 'joindate', 'resigndate', 'passportvaliduntil']);
 const PHONE_VALUE_KEYS = new Set(['mobile', 'phone', 'altphone']);
+// HRMS_BUG_457 — the bank account number is MASKED in the read-only views
+// ("Mask the account number in views"): only the last 4 digits stay visible.
+const MASKED_VALUE_KEYS = new Set(['accountnumber', 'confirmaccountnumber']);
 // Internal keys that must never be printed (data URLs / bookkeeping).
 const DETAIL_SKIP_KEYS = new Set(['photopreview', 'bankproofid', '__pinpatch', 'uploaded']);
+
+/** HRMS_BUG_457 — keep the last 4 digits readable, mask the rest. */
+function maskAccountNumber(v: string): string {
+  const digits = String(v).replace(/\s/g, '');
+  const tail = digits.slice(-4);
+  const head = digits.slice(0, Math.max(0, digits.length - 4));
+  return `${'•'.repeat(Math.min(8, Math.max(4, head.length)))}${tail}`;
+}
 
 function detailValue(key: string, v: unknown): string {
   if (v === undefined || v === null || String(v).trim() === '') return '—';
   if (typeof v === 'boolean') return v ? 'Yes' : 'No';
   const k = key.toLowerCase();
+  if (MASKED_VALUE_KEYS.has(k)) return maskAccountNumber(String(v));
   if (DATE_VALUE_KEYS.has(k) || k.endsWith('date')) return fmtDateDMY(String(v));
   if (PHONE_VALUE_KEYS.has(k)) return formatMobileValue(v);
   return String(v);
@@ -1306,6 +1332,9 @@ function OnboardingWizard({
   const requiredTotal = requiredSteps.length;
   const allRequiredDone = requiredTotal > 0 && doneCount >= requiredTotal;
   const pct = requiredTotal ? Math.round((doneCount / requiredTotal) * 100) : 0;
+  // BUG_431 — the banner calls out the sections HR returned for correction
+  // ("1 section needs correction") so the drop from 100% is explained in words.
+  const correctionCount = requiredSteps.filter(s => rowFor(s.key)?.status === 'needs_correction').length;
 
   // Deadline: joining date minus 7 days (design: "Complete by 08 Dec" for a
   // 15 Dec joiner); fall back to today + 7 days.
@@ -1338,6 +1367,15 @@ function OnboardingWizard({
 
   // Inline validation errors for the ACTIVE section (BUG_366)
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  // BUG_366 — every navigation (stepper pill, Review row button, Previous)
+  // clears the previous step's inline errors, so a stale "required" banner or
+  // highlight never bleeds into another section. Saves keep their errors until
+  // the next validation runs.
+  const gotoStep = useCallback((key: string) => {
+    setFieldErrors({});
+    setActiveKey(key);
+  }, []);
 
   // Save the active section (draft keeps it editable; submit validates first)
   const [savingState, setSavingState] = useState<'draft' | 'submit' | null>(null);
@@ -1492,6 +1530,11 @@ function OnboardingWizard({
           </div>
           <div className="obw-ring-meta">
             <b>{doneCount} of {requiredTotal} required sections</b>
+            {correctionCount > 0 && (
+              <div style={{ marginTop: 2, fontSize: 10.5, fontWeight: 700, color: '#fca5a5' }}>
+                {correctionCount} section{correctionCount !== 1 ? 's' : ''} need{correctionCount === 1 ? 's' : ''} correction
+              </div>
+            )}
             {daysLeft > 0
               ? <>Due {fmtDate(deadline.toISOString())} · <span style={{ color: '#fbbf24' }}>{daysLeft} day{daysLeft !== 1 ? 's' : ''} left</span></>
               : <>Due {fmtDate(deadline.toISOString())}</>}
@@ -1526,11 +1569,11 @@ function OnboardingWizard({
             <div
               key={s.key}
               className={`obw-step ${isOn ? 'on' : ''} ${done ? 'done' : ''} ${fixNeeded ? 'err' : ''}`}
-              onClick={() => setActiveKey(s.key)}
+              onClick={() => gotoStep(s.key)}
               role="button"
               tabIndex={0}
               aria-current={isOn ? 'step' : undefined}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setActiveKey(s.key); }}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') gotoStep(s.key); }}
             >
               <span className="st-ic">
                 {done && s.key !== 'review'
@@ -1588,7 +1631,7 @@ function OnboardingWizard({
                         <div className="muted xs">{detail}</div>
                       </div>
                       <span className="rev-st">{label}</span>
-                      <Btn small variant="ghost" icon="edit" onClick={() => setActiveKey(s.key)}>{done ? 'View' : fixNeeded ? 'Fix' : s.optional ? 'Open' : 'Fill'}</Btn>
+                      <Btn small variant="ghost" icon="edit" onClick={() => gotoStep(s.key)}>{done ? 'View' : fixNeeded ? 'Fix' : s.optional ? 'Open' : 'Fill'}</Btn>
                     </div>
                   );
                 })}
@@ -1613,7 +1656,7 @@ function OnboardingWizard({
                 )}
               </div>
               <div className="obw-foot">
-                <button className="obw-btn" onClick={() => setActiveKey(steps[steps.length - 2]?.key || 'personal')} disabled={steps.length < 2}>
+                <button className="obw-btn" onClick={() => gotoStep(steps[steps.length - 2]?.key || 'personal')} disabled={steps.length < 2}>
                   <Icon name="left" size={14} /> Previous
                 </button>
                 <div className="row g8">
@@ -1691,7 +1734,7 @@ function OnboardingWizard({
               <div className="obw-foot">
                 <button
                   className="obw-btn"
-                  onClick={() => { setFieldErrors({}); setActiveKey(steps[Math.max(0, activeIdx - 1)].key); }}
+                  onClick={() => gotoStep(steps[Math.max(0, activeIdx - 1)].key)}
                   disabled={activeIdx === 0}
                 >
                   <Icon name="left" size={14} /> Previous

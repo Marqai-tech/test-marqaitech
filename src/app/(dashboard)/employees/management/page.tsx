@@ -48,11 +48,15 @@ export default function ManagementListPage() {
   const [reportsFor, setReportsFor] = useState<any>(null);
   const [reportsData, setReportsData] = useState<{ reportees: any[]; reportsTo: any; manager?: any } | null>(null);
   const [reportsLoading, setReportsLoading] = useState(false);
+  // BUG_537 — the drill-down list is searchable (name / Employee ID /
+  // designation / branch) so large teams stay usable.
+  const [reportsQuery, setReportsQuery] = useState('');
 
   const openReports = (row: any) => {
     setReportsFor(row);
     setReportsData(null);
     setReportsLoading(true);
+    setReportsQuery('');
     fetch(apiUrl(`/api/employees/reportees?employeeId=${encodeURIComponent(row.id)}`), { headers: getAuthHeaders() })
       .then(r => r.json())
       .then(d => setReportsData({ reportees: d.reportees || [], reportsTo: d.reportsTo || null, manager: d.manager || null }))
@@ -61,14 +65,39 @@ export default function ManagementListPage() {
   };
 
   useEffect(() => {
-    fetch(apiUrl('/api/employees?limit=200'), { headers: getAuthHeaders() })
-      .then(r => r.json())
-      .then(d => {
-        const list = d.employees || d.data || d.items || [];
-        setAll(list);
+    // BUG_536/537 — the list API caps `limit` at 100, so a single
+    // ?limit=200 call silently truncated the roster. Fetch every page so
+    // managers/reportees beyond row 100 are never missed.
+    const headers = getAuthHeaders();
+    (async () => {
+      try {
+        const first = await fetch(apiUrl('/api/employees?limit=100&page=1'), { headers })
+          .then(r => r.json())
+          .catch(() => null);
+        const firstList: any[] = first?.employees || first?.data || first?.items || [];
+        const total = Number(first?.pagination?.total ?? firstList.length) || firstList.length;
+        const pages = Math.max(1, Math.ceil(total / 100));
+        const rest = pages > 1
+          ? await Promise.all(
+              Array.from({ length: pages - 1 }, (_, i) =>
+                fetch(apiUrl(`/api/employees?limit=100&page=${i + 2}`), { headers })
+                  .then(r => r.json())
+                  .catch(() => null),
+              ),
+            )
+          : [];
+        const merged = [...firstList, ...rest.flatMap((j: any) => j?.employees || j?.data || j?.items || [])];
+        const seen = new Set<string>();
+        setAll(merged.filter((e: any) => {
+          const k = String(e?.id ?? '');
+          if (k && seen.has(k)) return false;
+          if (k) seen.add(k);
+          return true;
+        }));
+      } finally {
         setLoading(false);
-      })
-      .catch(() => setLoading(false));
+      }
+    })();
   }, []);
 
   const rows = useMemo(() => {
@@ -245,20 +274,42 @@ export default function ManagementListPage() {
             No direct reports.
           </div>
         ) : (
-          <div style={{ maxHeight: 380, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
-            {reportsData!.reportees.map((r: any) => (
-              <div key={r.id} className="row g10" style={{ padding: '9px 6px', borderBottom: '1px solid var(--line-2)', alignItems: 'center' }}>
-                <Avatar name={r.name} size={30} />
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div className="strong">{r.name}</div>
-                  <div className="muted xs">
-                    {r.employeeId || '—'} · {r.designation}{r.department && r.department !== '—' ? ` · ${r.department}` : ''}
+          <>
+            {/* BUG_537 — searchable drill-down */}
+            <SearchBox
+              w="100%"
+              placeholder="Search reports by name, ID, designation…"
+              value={reportsQuery}
+              onChange={(e: any) => setReportsQuery(e.target.value)}
+            />
+            <div style={{ maxHeight: 380, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+              {reportsData!.reportees
+                .filter((r: any) => {
+                  const q = reportsQuery.trim().toLowerCase();
+                  if (!q) return true;
+                  return `${r.name || ''} ${r.employeeId || ''} ${r.designation || ''} ${r.department || ''} ${r.branch || ''}`.toLowerCase().includes(q);
+                })
+                .map((r: any) => (
+                  <div key={r.id} className="row g10" style={{ padding: '9px 6px', borderBottom: '1px solid var(--line-2)', alignItems: 'center' }}>
+                    <Avatar name={r.name} size={30} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div className="strong">{r.name}</div>
+                      <div className="muted xs">
+                        {r.employeeId || '—'} · {r.designation}{r.department && r.department !== '—' ? ` · ${r.department}` : ''}
+                      </div>
+                    </div>
+                    <span className="muted xs">{r.branch}</span>
                   </div>
-                </div>
-                <span className="muted xs">{r.branch}</span>
-              </div>
-            ))}
-          </div>
+                ))}
+              {reportsData!.reportees.filter((r: any) => {
+                const q = reportsQuery.trim().toLowerCase();
+                if (!q) return false;
+                return `${r.name || ''} ${r.employeeId || ''} ${r.designation || ''} ${r.department || ''} ${r.branch || ''}`.toLowerCase().includes(q);
+              }).length === 0 && reportsQuery.trim() !== '' && (
+                <div className="muted" style={{ padding: 18, textAlign: 'center' }}>No matching reports.</div>
+              )}
+            </div>
+          </>
         )}
       </Modal>
     </div>

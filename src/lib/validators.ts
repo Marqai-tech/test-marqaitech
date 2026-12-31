@@ -19,12 +19,26 @@
 
 // ─── Email ──────────────────────────────────────────────────────────────
 
+/**
+ * BUG_629 — obviously invalid / test email TLDs (the IANA reserved names plus
+ * common in-house suffixes). QA saw joiners saved with "@…example" addresses
+ * that could never receive an invitation; the format regex alone accepts them,
+ * so the personal/official email validators reject these domains explicitly.
+ */
+const INVALID_EMAIL_TLDS = new Set(['example', 'test', 'invalid', 'localhost', 'local', 'none']);
+
 export function validateEmail(email: string): { valid: boolean; error?: string } {
   if (!email || !email.trim()) return { valid: false, error: 'Email is required' };
   const trimmed = email.trim();
   // RFC 5322 simplified — covers 99.9% of real-world emails
   const emailRegex = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
   if (!emailRegex.test(trimmed)) return { valid: false, error: 'Invalid email format (e.g., name@domain.com)' };
+  // BUG_629 — block test / reserved domains (.example, .test, …) — real
+  // invitations can never be delivered to them (gmail.com etc. stay valid).
+  const tld = trimmed.split('.').pop()?.toLowerCase() || '';
+  if (INVALID_EMAIL_TLDS.has(tld)) {
+    return { valid: false, error: 'Test or invalid email domains (e.g. .example, .test) are not allowed — enter a real email address that can receive the invitation' };
+  }
   if (trimmed.length > 254) return { valid: false, error: 'Email is too long (max 254 characters)' };
   return { valid: true };
 }

@@ -48,6 +48,23 @@ function fmtDate(d: any): string {
   if (isNaN(dt.getTime())) return String(d);
   return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
+
+/**
+ * Mobile numbers read as "98765 43210" (BUG_427 — the same formatting the
+ * Onboarding Tracker's View Details uses): +91 / 91 / leading-0 variants are
+ * stripped before grouping, and anything that is not a plain number is
+ * printed as-is.
+ */
+function fmtPhone(raw: any): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '—';
+  if (!/^\+?[\d\s()\-]+$/.test(s)) return s;
+  const digits = s.replace(/\D/g, '');
+  const local = digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : digits;
+  if (local.length === 10 && /^[6-9]/.test(local)) return `${local.slice(0, 5)} ${local.slice(5)}`;
+  if (local.length === 11 && local.startsWith('0')) return `${local.slice(1, 6)} ${local.slice(6)}`;
+  return s;
+}
 function dayVal(d: any): string {
   if (!d) return '';
   const dt = new Date(d);
@@ -586,7 +603,7 @@ export default function EmployeeDetailPage() {
               <span><Icon name="building" size={13} />{branch}</span>
               <span><Icon name="user" size={13} />Reports to <b>&nbsp;{mgr}</b></span>
               <span><Icon name="mail" size={13} />{emp.email || '—'}</span>
-              <span><Icon name="phone" size={13} />{emp.phone || '—'}</span>
+              <span><Icon name="phone" size={13} />{emp.phone ? fmtPhone(emp.phone) : '—'}</span>
               <span><Icon name="shield" size={13} />Role: <b>&nbsp;{role}</b></span>
             </div>
           </div>
@@ -807,7 +824,7 @@ export default function EmployeeDetailPage() {
               <div><dt>Login Role</dt><dd><Badge tone="blue">{role}</Badge></dd></div>
               <div><dt>Work Email</dt><dd>{emp.email || '—'}</dd></div>
               <div><dt>Personal Email</dt><dd>{emp.personalEmail || '—'}</dd></div>
-              <div><dt>Phone</dt><dd>{emp.phone || '—'}</dd></div>
+              <div><dt>Phone</dt><dd>{emp.phone ? fmtPhone(emp.phone) : '—'}</dd></div>
               <div><dt>Date of Birth</dt><dd>{fmtDate(emp.dateOfBirth)}</dd></div>
             </div>
           </Card>
@@ -1025,9 +1042,9 @@ export default function EmployeeDetailPage() {
                   <div key={i} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                     <div>
                       <b style={{ fontSize: 13 }}>{c.name || '—'}</b>
-                      <div className="muted xs">{[c.relationship, c.altPhone ? `Alt ${c.altPhone}` : ''].filter(Boolean).join(' · ') || '—'}</div>
+                      <div className="muted xs">{[c.relationship, c.altPhone ? `Alt ${fmtPhone(c.altPhone)}` : ''].filter(Boolean).join(' · ') || '—'}</div>
                     </div>
-                    <span className="mono xs">{c.phone || '—'}</span>
+                    <span className="mono xs">{c.phone ? fmtPhone(c.phone) : '—'}</span>
                     {i === 0 && <Badge tone="green">Primary</Badge>}
                   </div>
                 ))}
@@ -1108,9 +1125,10 @@ export default function EmployeeDetailPage() {
             fields={[
               ['Official Email', emp.email || '—', 'lock'],
               ['Personal Email', emp.personalEmail || '—'],
-              ['Mobile Number', emp.phone || '—'],
-              ['Alternate Mobile', emp.alternatePhone || '—'],
-              ['Work Phone', emp.workPhone || '—'],
+              // BUG_427 — mobile numbers formatted 98765 43210 (+91 / 0 / 91 variants stripped)
+              ['Mobile Number', emp.phone ? fmtPhone(emp.phone) : '—'],
+              ['Alternate Mobile', emp.alternatePhone ? fmtPhone(emp.alternatePhone) : '—'],
+              ['Work Phone', emp.workPhone ? fmtPhone(emp.workPhone) : '—'],
               ['LinkedIn', emp.linkedinUrl || '—'],
             ]}
           />

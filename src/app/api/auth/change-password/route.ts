@@ -85,8 +85,13 @@ export async function POST(request: Request) {
     const tenantId = decoded.tenantId as string | undefined;
 
     const body = await request.json().catch(() => ({}));
-    const currentPassword = String(body.currentPassword || '');
-    const newPassword = String(body.newPassword || '');
+    // HRMS_BUG_628 — trim the current (temporary) password exactly like the
+    // login route does: pasted credentials often carry a trailing tab/space,
+    // the login trimmed them away (sign-in succeeded, "set new password"
+    // screen reached) and the UNtrimmed stash then failed this verify with
+    // "Current password is incorrect" although the email password was used.
+    const currentPassword = String(body.currentPassword || '').trim();
+    const newPassword = String(body.newPassword || '').trim();
 
     if (!newPassword) {
       return NextResponse.json(
@@ -242,14 +247,18 @@ export async function POST(request: Request) {
       `[ChangePassword] Password changed for ${row.email} (db=${db === platformDb ? 'platform' : 'tenant'}, mirrored=${mirrored}, currentPassword=${decision})`,
     );
 
-    // HRMS_BUG_292 — first login with HR-issued credentials (the temporary
-    // password flag was still set): sync the account activation with the
+    // HRMS_BUG_292 / HRMS_BUG_608 — sync the account activation with the
     // employee status so the joiner is not told "Account not activated" while
-    // the Directory shows them Active. Only an Active employee still before
-    // HR verification is activated (see shouldActivateOnPasswordSet); best
-    // effort — the password change itself is already complete.
+    // the Directory shows them Active. Runs on EVERY successful self-service
+    // change (not only the forced first-login change): an employee whose
+    // Directory status is Active but whose lifecycle is still pre-onboarding
+    // (pending_joining / invitation_sent / draft) is reconciled here, so the
+    // change-password flow is never blocked by the onboarding status. Only an
+    // Active employee still before HR verification is activated (see
+    // shouldActivateOnPasswordSet); best effort — the password change itself
+    // is already complete.
     let activated = false;
-    if (row.mustChangePassword) {
+    {
       // The Employee row lives in the tenant DB next to its User; when the
       // token resolved platform-first, look there too (mirror ids may differ).
       let employeeDb: typeof db | null = db;

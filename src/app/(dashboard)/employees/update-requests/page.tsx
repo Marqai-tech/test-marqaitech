@@ -153,6 +153,43 @@ function catLabel(c: string, fieldLabel?: string | null): string {
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }
 
+// BUG_440/404 — section-edit requests (experience / family / documents…) carry a
+// JSON payload in oldValue / newValue, not a single value. The reviewer's diff
+// table must read like the employee's own request page ("3 entries: X, Y, Z")
+// instead of a raw JSON blob. Returns null when the row is NOT a section request.
+const SECTION_REQUEST_KEYS = new Set(['experience', 'family', 'documents', 'achievements', 'verification', 'health']);
+function sectionChangeRows(fieldName: unknown, fieldLabel: unknown, rawOld: unknown, rawNew: unknown): [string, string, string][] | null {
+  if (!SECTION_REQUEST_KEYS.has(String(fieldName || ''))) return null;
+  const label = String(fieldLabel || fieldName || 'Profile section').replace(/\s*\(section edit\)\s*$/i, '').trim() || 'Profile section';
+  const summarize = (raw: unknown): string => {
+    if (raw === null || raw === undefined || String(raw).trim() === '') return MISSING;
+    try {
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (!parsed || typeof parsed !== 'object') return 'Recorded details on file';
+      const parts: string[] = [];
+      const entries: any[] = Array.isArray((parsed as any).entries) ? (parsed as any).entries : [];
+      if (entries.length) {
+        const names = entries.map((e: any) => e?.name || e?.title || e?.company || '?').filter(Boolean).slice(0, 4).join(', ');
+        const count = label === 'Experience & Education'
+          ? `${entries.length} employer${entries.length > 1 ? 's' : ''}`
+          : `${entries.length} entr${entries.length > 1 ? 'ies' : 'y'}`;
+        parts.push(`${count}${names ? `: ${names}` : ''}`);
+      }
+      const edu: any[] = Array.isArray((parsed as any).educationEntries) ? (parsed as any).educationEntries : [];
+      if (edu.length) {
+        const degrees = edu.map((q: any) => q?.degree || '?').filter(Boolean).slice(0, 4).join(', ');
+        parts.push(`${edu.length} qualification${edu.length > 1 ? 's' : ''}${degrees ? `: ${degrees}` : ''}`);
+      }
+      if (parts.length) return parts.join(' · ');
+      if ((parsed as any).current !== undefined) return 'Recorded details on file';
+      return 'Submitted for review';
+    } catch {
+      return 'Submitted for review';
+    }
+  };
+  return [[label, summarize(rawOld), summarize(rawNew)]];
+}
+
 // BUG_440 — both entry points open the same live My Profile request form.
 function RedirectToProfileForm() {
   const router = useRouter();
@@ -273,17 +310,24 @@ export default function UpdateRequestsPage() {
     const ref = `REQ-${String(r.id || '').slice(-6).toUpperCase()}`;
     // The API stores changes as individual field requests (fieldName + oldValue + newValue)
     // Map them to the [field, oldVal, newVal] tuple format the UI expects
-    // BUG_383 — missing values read "Not provided"; BUG_409/410 — photo rows
-    // keep the raw image values so the detail can render thumbnails.
+    // BUG_383 — missing values read "Not provided"; BUG_409/410 — photo rows keep
+    // the raw image values on photoOld / photoNew so the detail can render thumbnails.
     const photo = isPhotoRequest(r);
     // BUG_306 — mask bank account numbers in every change row.
-    const changes = r.fieldName
-      ? [[r.fieldLabel || r.fieldName, diffValue(r.fieldName, r.fieldLabel, r.oldValue), diffValue(r.fieldName, r.fieldLabel, r.newValue)]]
-      : Array.isArray(r.changes)
-        ? r.changes.map((c: any) => Array.isArray(c)
-          ? c
-          : [c.field || c.fieldName, diffValue(c.field || c.fieldName, c.fieldLabel, c.oldValue ?? c.old), diffValue(c.field || c.fieldName, c.fieldLabel, c.newValue ?? c.new)])
-        : [];
+    // BUG_440 — section-edit rows summarize their JSON payload; photo rows keep
+    // friendly labels (the images themselves render as thumbnails in the detail).
+    const sectionRows = sectionChangeRows(r.fieldName, r.fieldLabel, r.oldValue, r.newValue);
+    const changes = photo
+      ? [['Profile Photo', 'Current photo', 'Submitted photo']]
+      : sectionRows
+        ? sectionRows
+        : r.fieldName
+          ? [[r.fieldLabel || r.fieldName, diffValue(r.fieldName, r.fieldLabel, r.oldValue), diffValue(r.fieldName, r.fieldLabel, r.newValue)]]
+          : Array.isArray(r.changes)
+            ? r.changes.map((c: any) => Array.isArray(c)
+              ? c
+              : [c.field || c.fieldName, diffValue(c.field || c.fieldName, c.fieldLabel, c.oldValue ?? c.old), diffValue(c.field || c.fieldName, c.fieldLabel, c.newValue ?? c.new)])
+            : [];
     return {
       id: r.id,
       ref,

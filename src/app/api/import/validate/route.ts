@@ -632,6 +632,21 @@ export async function POST(req: NextRequest) {
           error: 'Contract End Date is required for Contract / Intern / Consultant',
         });
       }
+      // BUG_626 — Contract End Date must not precede the Contract Start Date
+      // (the start falls back to the Date of Joining, like Add Employee). The
+      // "not in the past" rule is NOT applied here: historical imports carry
+      // already-ended contracts legitimately.
+      if (mode === 'new' && !blank(rec.contractEnd) && !blank(rec.contractStart ?? rec.doj)) {
+        const csD = parseImportDate(String(rec.contractStart ?? rec.doj ?? ''));
+        const ceD = parseImportDate(String(rec.contractEnd ?? ''));
+        if (csD instanceof Date && ceD instanceof Date && ceD.getTime() < csD.getTime()) {
+          issues.push({
+            field: 'Contract End Date', type: 'Conditional', sev: 'Error', value: String(rec.contractEnd ?? ''),
+            error: 'Contract End Date must be after the Contract Start Date',
+            expected: 'An end date on or after the start date', fix: 'Correct the Contract End Date',
+          });
+        }
+      }
 
       // ── Duplicates / update matching ──
       // (empIdRaw was normalised above — "Auto" counts as blank, BUG_395)

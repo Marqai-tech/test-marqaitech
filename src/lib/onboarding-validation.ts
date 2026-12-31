@@ -146,11 +146,13 @@ const DOCUMENT_SLOT_SPECS: DocumentSlotSpec[] = [
   { key: 'identity_document', category: 'identification', type: 'passport', label: 'Identity document', note: 'Aadhaar, PAN or Passport — choose the type, then upload', required: false, identityChoice: IDENTITY_DOCUMENT_TYPES },
   { key: 'cancelled_cheque', category: 'financial', type: 'bank_proof', label: 'Cancelled cheque or passbook first page', note: 'Proof of your salary account', required: true, needsSalaryAccount: true },
   // HRMS_BUG_295 — education documents: 10th and 12th marks cards are
-  // mandatory; for the degree only the FINAL-YEAR consolidated marks card is
-  // asked for (replaces the generic "Degree certificate").
+  // mandatory; for 12th / Diploma and the degree ONLY the final-year
+  // consolidated marks card is accepted (HRMS_BUG_611 — never individual
+  // year-wise or semester-wise marks cards). The rule travels in the slot
+  // note, which the Documents step renders right beside the upload picker.
   { key: 'tenth_marks_card', category: 'qualifications', type: 'tenth_marks_card', label: '10th marks card', note: 'Secondary school marks statement', required: true },
-  { key: 'twelfth_marks_card', category: 'qualifications', type: 'twelfth_marks_card', label: '12th marks card', note: 'Higher secondary marks statement', required: true },
-  { key: 'degree_certificate', category: 'qualifications', type: 'education', label: 'Degree — final-year consolidated marks card', note: 'Consolidated marks card of the final year / all semesters', required: true },
+  { key: 'twelfth_marks_card', category: 'qualifications', type: 'twelfth_marks_card', label: '12th / Diploma — final-year consolidated marks card', note: 'Final-year consolidated marks card only — year-wise or semester-wise marks cards are not accepted', required: true },
+  { key: 'degree_certificate', category: 'qualifications', type: 'education', label: 'Degree — final-year consolidated marks card', note: 'Final-year consolidated marks card only — year-wise or semester-wise marks cards are not accepted', required: true },
   { key: 'photo', category: 'identification', type: 'id_proof', label: 'Passport-size photo', note: 'Recent, white background', required: true },
   { key: 'offer_letter', category: 'onboarding', type: 'contract', label: 'Signed offer letter', note: 'Signed copy of the offer letter', required: true },
   // Document Requirements — experienced-only slots carry required: true: the

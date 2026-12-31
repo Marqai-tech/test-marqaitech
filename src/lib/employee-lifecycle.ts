@@ -173,7 +173,11 @@ export function hashFileBuffer(buf: Buffer): string {
  * recorded fills the portal like any other joiner).
  */
 const ALLOWED_TRANSITIONS: Record<LifecycleStatus, LifecycleStatus[]> = {
-  draft: ['pending_joining'],
+  // HRMS_BUG_608 — draft → active: a joiner HR added directly (Directory
+  // status Active) who sets their own password on first login is reconciled to
+  // the active lifecycle so "Account not activated" can never contradict the
+  // Directory ("Account activation and lifecycle status must be the same value").
+  draft: ['pending_joining', 'active'],
   pending_joining: ['invitation_sent', 'profile_in_progress', 'submitted_for_verification', 'active'], // forward fill / direct-activate shortcut for seeded employees
   invitation_sent: ['profile_in_progress', 'submitted_for_verification', 'pending_joining', 'active'],
   // Bug-sheet approval flow: HR can approve the profile directly from ANY

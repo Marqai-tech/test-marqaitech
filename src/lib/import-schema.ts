@@ -564,7 +564,10 @@ export const FIELD_TO_DB: Record<string, DbFieldMap> = {
 // ─── Format validators (mirrors the reference engine) ───────────────────────
 
 export const FORMAT: Record<string, { re: RegExp; exp: string; fix: string; up?: boolean; digits?: boolean }> = {
-  email: { re: /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i, exp: 'name@domain.com', fix: 'Enter a valid email address, e.g. name@domain.com' },
+  // BUG_629 — the negative lookahead also rejects the reserved / test TLDs
+  // (.example, .test, .invalid, .localhost, .local, .none): joiners with such
+  // addresses can never receive the invitation, so the row fails validation.
+  email: { re: /^(?!.*\.(?:example|test|invalid|localhost|local|none)$)[^\s@]+@[^\s@]+\.[a-z]{2,}$/i, exp: 'name@domain.com', fix: 'Enter a valid email address, e.g. name@domain.com' },
   pan: { re: /^[A-Z]{5}[0-9]{4}[A-Z]$/, exp: '5 letters + 4 digits + 1 letter (ABCDE1234F)', fix: 'Correct the PAN to the 10-character format ABCDE1234F', up: true },
   aadhaar: { re: /^[2-9][0-9]{11}$/, exp: '12 digits, not starting with 0 or 1', fix: 'Enter the 12-digit Aadhaar number', digits: true },
   uan: { re: /^[0-9]{12}$/, exp: '12 digits', fix: 'Enter the 12-digit UAN', digits: true },

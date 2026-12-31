@@ -76,7 +76,9 @@ export default function SetNewPasswordPage() {
     let stashed = false;
     try {
       const temp = sessionStorage.getItem('tb_temp_password');
-      if (temp) { setCurrentPassword(temp); stashed = true; }
+      // HRMS_BUG_628 — trim: the login API verifies the trimmed password, so a
+      // stash carrying pasted trailing whitespace must not fail the re-check.
+      if (temp && temp.trim()) { setCurrentPassword(temp.trim()); stashed = true; }
     } catch { /* storage blocked — the sign-in itself verifies the password */ }
     setStashPresent(stashed);
     setReady(true);

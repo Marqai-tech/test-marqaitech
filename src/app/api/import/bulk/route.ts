@@ -13,6 +13,9 @@ import {
 } from '@/lib/import-schema';
 import { recordBatch, nextBatchId, readBatches } from '../batch/route';
 import { safeAuditLog } from '@/lib/audit-safe';
+// BUG_629 — format + test-domain rejection for the emails a row carries
+// (mirror of the Validate step's FORMAT.email rule at commit time).
+import { validateEmail } from '@/lib/validators';
 
 function corsHeaders() {
   return {
@@ -549,6 +552,22 @@ async function runEmployeesJsonImport(req: NextRequest): Promise<NextResponse> {
         } else {
           if (rec.firstName && !rec.lastName) throw new Error('Last Name is required when First Name is provided');
           if (dateOfJoining === 'bad') throw new Error('Date of Joining must be a valid date');
+        }
+        // BUG_629 — invalid / test email domains (.example, .test, …) and
+        // malformed addresses are rejected at commit time as well (the
+        // Validate step flags them, but "validate first" can be OFF).
+        // NEW mode only: an Update-mode row re-exports the STORED (possibly
+        // legacy .example) address, and blank / unchanged cells must never
+        // block the update of other fields.
+        if (mode === 'new') {
+          if (personalEmail) {
+            const peErr = validateEmail(personalEmail);
+            if (!peErr.valid) throw new Error(`Personal Email: ${peErr.error}`);
+          }
+          if (officialEmail) {
+            const oeErr = validateEmail(officialEmail);
+            if (!oeErr.valid) throw new Error(`Company Email ID: ${oeErr.error}`);
+          }
         }
 
         // ── Direct column values (verified Employee columns only) ──

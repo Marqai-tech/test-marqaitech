@@ -421,6 +421,16 @@ export default function TerminationPage() {
     return Boolean(row.submittedById && authUser?.id && String(row.submittedById) === String(authUser.id));
   };
 
+  /* BUG_614 — Revoke / Reinstate: a COMPLETED termination (already effective —
+     the employee was set to terminated and the portal access removed) can be
+     revoked by HR / admin (or via the employee's approved revocation request —
+     the same Approve revocation button above). The employee goes back to Active
+     with the SAME employee ID; the server performs and logs the reinstatement. */
+  const mayReinstateRow = (row: TerminationRow): boolean =>
+    String(row.status || '').toLowerCase() === 'completed'
+    && canEditEmployeeRecords(authUser?.role)
+    && row.revokeRequest?.status !== 'pending';
+
   const openRevoke = (row: TerminationRow) => { setRevokeReason(''); setRevokeRow(row); };
 
   /* HRMS_BUG_298 — the employee asked HR to revoke this termination (own record,
@@ -470,7 +480,8 @@ export default function TerminationPage() {
       if (!res.ok || data.error) {
         toast(String(data.error || 'Failed to revoke the termination'), 'red');
       } else {
-        toast('Termination revoked');
+        // BUG_614 — a completed termination reinstates the employee on revoke
+        toast(data.reinstated ? 'Termination revoked — employee reinstated (status Active, portal access restored)' : 'Termination revoked');
         setRevokeRow(null);
         setRevokeReason('');
         setChainRow((prev) => (prev && prev.id === row.id ? { ...prev, status: 'revoked' } : prev));
@@ -670,6 +681,10 @@ export default function TerminationPage() {
                     {mayRevokeRow(it) && it.revokeRequest?.status !== 'pending' && (
                       <Btn small variant="ghost" icon="x" title="Revoke this termination request" aria-label={`Revoke termination ${it.requestNo || it.id}`} style={{ color: '#b91c1c' }} onClick={() => openRevoke(it)}>Revoke</Btn>
                     )}
+                    {/* BUG_614 — completed (already effective) termination: HR / admin reinstates the employee */}
+                    {mayReinstateRow(it) && (
+                      <Btn small variant="ghost" icon="check" title="Revoke this effective termination and reinstate the employee (status Active, same employee ID)" aria-label={`Reinstate employee after termination ${it.requestNo || it.id}`} style={{ color: '#1b7f4b' }} onClick={() => openRevoke(it)}>Reinstate</Btn>
+                    )}
                     <Btn small variant="ghost" icon="list" onClick={() => setChainRow(it)}>Chain</Btn>
                   </div>
                 </div>
@@ -694,6 +709,10 @@ export default function TerminationPage() {
             {/* termination revoke flow — same rule as the list button; opens the reason dialog */}
             {chainRow && mayRevokeRow(chainRow) && (
               <Btn icon="x" style={{ color: '#b91c1c' }} onClick={() => { if (chainRow) openRevoke(chainRow); }}>Revoke termination</Btn>
+            )}
+            {/* BUG_614 — reinstate an already-effective termination from the chain panel */}
+            {chainRow && mayReinstateRow(chainRow) && (
+              <Btn icon="check" style={{ color: '#1b7f4b' }} onClick={() => { if (chainRow) openRevoke(chainRow); }}>Reinstate employee</Btn>
             )}
             <Btn variant="primary" onClick={() => setChainRow(null)}>Close</Btn>
           </div>
@@ -779,24 +798,32 @@ export default function TerminationPage() {
       <Modal
         open={Boolean(revokeRow)}
         onClose={() => { if (!revoking) { setRevokeRow(null); setRevokeReason(''); } }}
-        title="Revoke termination"
+        title={revokeRow?.status === 'completed' ? 'Revoke / Reinstate termination' : 'Revoke termination'}
         sub={revokeRow ? `${revokeRow.requestNo || revokeRow.id} · ${revokeRow.employeeName || 'Unknown'} · ${fmtDate(revokeRow.terminationDate)}` : ''}
         w={520}
         footer={
           <div className="row g8">
             <Btn disabled={revoking} onClick={() => { setRevokeRow(null); setRevokeReason(''); }}>Cancel</Btn>
             <Btn icon="x" disabled={revoking} style={{ background: '#b91c1c', borderColor: '#b91c1c', color: '#fff' }} onClick={() => { void doRevoke(); }}>
-              {revoking ? 'Revoking…' : 'Revoke termination'}
+              {revoking ? 'Revoking…' : revokeRow?.status === 'completed' ? 'Revoke & reinstate' : 'Revoke termination'}
             </Btn>
           </div>
         }
       >
         {revokeRow && (
           <div className="stack g10">
-            <div className="warn">
-              <Icon name="alert" size={14} />
-              This withdraws the termination request{revokeRow.status === 'pending' ? ' before any approval' : ' before its effective date'}. The record is kept as <b>Revoked</b>; the approvers and the employee are notified and no exit clearance or account actions will run.
-            </div>
+            {revokeRow.status === 'completed' ? (
+              /* BUG_614 — the termination already took effect: the revoke REINSTATES the employee */
+              <div className="warn">
+                <Icon name="alert" size={14} />
+                This termination has already taken effect. Revoking it REINSTATES the employee: status back to <b>Active</b>, same employee ID, portal access restored. The reinstatement is logged in the approval history and the employee is notified.
+              </div>
+            ) : (
+              <div className="warn">
+                <Icon name="alert" size={14} />
+                This withdraws the termination request{revokeRow.status === 'pending' ? ' before any approval' : ' before its effective date'}. The record is kept as <b>Revoked</b>; the approvers and the employee are notified and no exit clearance or account actions will run.
+              </div>
+            )}
             <Field label="Reason (optional)" hint="Recorded in the approval history and shared with the approvers">
               <Textarea rows={3} value={revokeReason} onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setRevokeReason(e.target.value)} placeholder="Why is this termination being revoked?" />
             </Field>

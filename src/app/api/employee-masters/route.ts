@@ -360,6 +360,40 @@ function authDenied() {
   return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
 }
 
+// ─── HRMS_BUG_551 — masters are HR / admin configuration ────────────────────
+// Reads stay open (every dropdown in the app consumes them, including the ESS
+// onboarding wizard's bank / country pickers) but writes change tenant-wide
+// configuration, so they are restricted to the same admin set the Company
+// module UI uses (the Create / Edit / Delete buttons are rendered only for
+// these roles — src/app/(dashboard)/company/masters/*). Deny-by-default with
+// a structured log line, matching the /api/rbac deny logging.
+const MASTER_WRITE_ROLES = ['super_admin', 'tenant_admin', 'ceo', 'admin'];
+function masterWriteDenied(
+  request: Request,
+  decoded: Record<string, unknown> | null,
+): NextResponse {
+  console.warn(JSON.stringify({
+    level: 'DENY',
+    tag: '[RBAC][DENY]',
+    at: new Date().toISOString(),
+    permission: 'company_masters:write',
+    reason: 'role not allowed to modify company masters',
+    userId: decoded?.userId ?? null,
+    userRole: decoded?.role ?? null,
+    tenantId: decoded?.tenantId ?? null,
+    method: request.method,
+    path: new URL(request.url).pathname,
+  }));
+  return NextResponse.json(
+    {
+      error: 'Access denied: only administrators can modify company masters.',
+      code: 'PERMISSION_DENIED',
+      required: 'company_masters:write',
+    },
+    { status: 403, headers: corsHeaders() },
+  );
+}
+
 /**
  * GET /api/employee-masters?type=grades
  * Returns the master items for the caller's TENANT scope (BUG_545) — all
@@ -584,6 +618,10 @@ export async function POST(request: Request) {
     if (!token) return authDenied();
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+    // HRMS_BUG_551 — deny-by-default role check: an ESS / employee account
+    // must not be able to create company masters (previously only a valid
+    // token was required).
+    if (!MASTER_WRITE_ROLES.includes(String(decoded.role || ''))) return masterWriteDenied(request, decoded);
 
     const tenantBlock = await checkTenantStatusOrBlock(request, corsHeaders);
     if (tenantBlock) return tenantBlock;
@@ -689,6 +727,8 @@ export async function PUT(request: Request) {
     if (!token) return authDenied();
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+    // HRMS_BUG_551 — deny-by-default role check (see POST above)
+    if (!MASTER_WRITE_ROLES.includes(String(decoded.role || ''))) return masterWriteDenied(request, decoded);
 
     const tenantBlock = await checkTenantStatusOrBlock(request, corsHeaders);
     if (tenantBlock) return tenantBlock;
@@ -788,6 +828,8 @@ export async function DELETE(request: Request) {
     if (!token) return authDenied();
     const decoded = await verifyToken(token);
     if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+    // HRMS_BUG_551 — deny-by-default role check (see POST above)
+    if (!MASTER_WRITE_ROLES.includes(String(decoded.role || ''))) return masterWriteDenied(request, decoded);
 
     const tenantBlock = await checkTenantStatusOrBlock(request, corsHeaders);
     if (tenantBlock) return tenantBlock;

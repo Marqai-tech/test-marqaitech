@@ -3,7 +3,7 @@ import React, { useState, useMemo, useEffect, type ChangeEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import {
   Icon, Avatar, Badge, Btn, PageHeader, Card, Field,
-  Grid, Modal, ProfileAvatar, toast, LockedInput,
+  Grid, Modal, ProfileAvatar, toast,
   getAuthHeaders, useCompanyOptions, useCompanyOptionsWithIds, useEmployeeOptions,
   useCompanyInfo, useLeavePolicies, useShifts,
   useHolidayCalendars, useAttendancePolicies, useVendors, useSubDepartments,
@@ -32,13 +32,12 @@ import { profileCompletionDueDate, PROFILE_COMPLETION_DUE_OPTIONS } from '@/lib/
 // Employer PF / Special allowance) so the form and the compensation API agree,
 // and ₹ formatting matches the rest of the product (Transfer / Promotion).
 import { defaultComponentsFromCtc, formatInrCtc } from '@/lib/employee-compensation';
-// Company Mapping — the Company field is AUTO-BOUND to the header
-// CompanySwitcher (companyContextStore hydrated from /api/me/context): it
-// mirrors whatever the switcher currently shows, and the shown company is
-// mapped to the created employee. To file the employee under another
-// company, the user switches it in the header first — the field follows.
+// Company Mapping (BUG_496/632) — the Company / Legal Entity field is REMOVED
+// from the form: the tenant admin creates employees only for their own
+// company, so the company is taken from the tenant context server-side
+// (payload.companyId resolves through the header company switcher / tenant
+// default — no company UI, no company wording).
 import { useCompanyContextStore } from '@/store/companyContextStore';
-import { useAuthStore } from '@/store/authStore';
 
 // ─── Constants ───
 const EMP_TYPES: string[] = EMPLOYMENT_TYPE_OPTIONS.filter(t => t !== 'All employees');
@@ -153,10 +152,10 @@ const INIT: FormState = {
   // Details emails are gone from the form.
   email: '', mobile: '', companyEmail: '', loginEmailChoice: 'personal',
   doj: '', type: '', subType: '', dept: '', subDept: '', desig: '',
-  // Company Mapping — NO form-state Company key: the Company field is a
-  // locked mirror of the header CompanySwitcher (auto-bound), so there is
-  // nothing to store here — the bound company id/name is derived from the
-  // switcher context at save time and sent as payload.companyId.
+  // Company Mapping (BUG_496/632) — NO form-state Company key and NO company
+  // field on the form: the tenant is the company, so the bound company
+  // id/name is derived from the session context at save time and sent as
+  // payload.companyId (server-side mapping only).
   mgr: '', branch: '', plant: '', posting: '', cc: '', category: '',
   grade: '', skill: '', hod: false,
   // BUG_318 (CTC capture at Add Employee) — the Annual CTC (₹ / year) entered
@@ -415,16 +414,10 @@ export default function AddEmployeePage() {
       .catch(() => { /* hint only */ });
   }, []);
 
-  // ─── Company Mapping — AUTO-BOUND to the header CompanySwitcher ───
-  // The field mirrors EXACTLY what the switcher button renders
-  // (effectiveCompanyLabel — the SAME store method the switcher uses, with
-  // the same role precedence). effectiveCompanyId() resolves the bound
-  // company id: the selected company (admins), the selected mapped company
-  // (multi-company employees) or the user's own company. When a specific
-  // company is in scope, save sends its id + name and the server maps it to
-  // the created employee; at an "all companies" scope nothing is sent and
-  // the server maps the tenant's default company.
-  const { user } = useAuthStore();
+  // ─── Company Mapping (BUG_496/632) — NO company field: the company is the
+  // tenant (resolved server-side). boundCompanyId + boundCompany only feed the
+  // save payload below so the created employee is mapped to the company the
+  // session is scoped to (switcher selection, else the tenant default).
   const companyCtx = useCompanyContextStore();
   const boundCompanyId = companyCtx.effectiveCompanyId();
   const boundCompany = boundCompanyId
@@ -432,10 +425,6 @@ export default function AddEmployeePage() {
       || companyCtx.mappedCompanies.find(c => c.id === boundCompanyId)
       || (companyCtx.ownCompany?.id === boundCompanyId ? companyCtx.ownCompany : null)
     : null;
-  // The display mirrors the switcher 1:1 — company name when a specific
-  // company is in scope, the switcher's own scope label ("Group X (group)" /
-  // "Tenant (all)") otherwise.
-  const companyDisplayName = boundCompany?.name || companyCtx.effectiveCompanyLabel(user?.role);
 
   // ─── WP-A masters wiring (endpoint task) — the Employment / Company Mapping
   // / Payroll dropdowns read the tenant's Employee Configuration masters and
@@ -674,6 +663,22 @@ export default function AddEmployeePage() {
   const esiHasNonDigits = esiRaw.length > 0 && esiDigits.length !== esiRaw.length;
   const esiInvalid = esiTooLong || esiHasNonDigits;
 
+  // BUG_626 — Contract End Date: for the tenure types that show contract
+  // dates, the end date must be AFTER the contract start date (start defaults
+  // to the date of joining, like the field does) and NOT in the past. The
+  // inline error + the blocked save mirror the API-side check added to
+  // POST /api/employees, so back-dated contracts are rejected in both places.
+  const CONTRACT_DATE_TYPES = ['Contract', 'Casual', 'Apprentice', 'Consultant'];
+  const isContractDateType = CONTRACT_DATE_TYPES.includes(f.type);
+  const contractStartRaw = String(f.contractStart || f.doj || '').trim();
+  const contractEndRaw = String(f.contractEnd || '').trim();
+  const contractStartD = contractStartRaw && !isNaN(new Date(contractStartRaw).getTime()) ? new Date(contractStartRaw) : null;
+  const contractEndD = contractEndRaw && !isNaN(new Date(contractEndRaw).getTime()) ? new Date(contractEndRaw) : null;
+  const todayMid = (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d; })();
+  const contractEndBeforeStart = !!(contractStartD && contractEndD && contractEndD.getTime() < contractStartD.getTime());
+  const contractEndInPast = !!(contractEndD && contractEndD.getTime() < todayMid.getTime());
+  const contractDatesInvalid = isContractDateType && (contractEndBeforeStart || contractEndInPast);
+
   // ─── BUG_318 (CTC capture at Add Employee) — Annual CTC parsing/validation.
   // Optional but recommended: QA's report is that CTC was NOWHERE capturable,
   // so the Transfer / Promotion pages showed ₹0. Employee Configuration →
@@ -711,7 +716,15 @@ export default function AddEmployeePage() {
   };
   const ev = (k: string) => (e: { target: { value: string } }) => set(k)(e.target.value);
 
-  const emailFmt = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(f.email.trim());
+  // BUG_607 — format-only personal email validation (every provider accepted:
+  // gmail.com, yahoo.com, outlook.com…). BUG_629 — obviously invalid / test
+  // domains (the reserved .example / .test / .invalid / .localhost / .local
+  // TLDs, e.g. "joiner@acme.example") are rejected — the same rule the API's
+  // validateEmail enforces, so a typo'd test address can never reach the invite.
+  const INVALID_EMAIL_TLDS = new Set(['example', 'test', 'invalid', 'localhost', 'local', 'none']);
+  const emailRawTrimmed = f.email.trim();
+  const emailFmt = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(emailRawTrimmed)
+    && !INVALID_EMAIL_TLDS.has(emailRawTrimmed.split('.').pop()?.toLowerCase() || '');
   // BUG_456 — mobile accepts digits only (non-digits stripped on input) and must
   // be exactly 10 digits; the error shows inline, together with the server's
   // "Mobile number already exists" / same-name duplicate responses.
@@ -738,7 +751,8 @@ export default function AddEmployeePage() {
   const tempPasswordRequired = hrManualPassword && f.invite !== 'later';
   const tempPasswordMissing = tempPasswordRequired && !String(f.tempPassword || '').trim();
   // BUG_318 — an invalid (non-positive / non-numeric) Annual CTC blocks the save.
-  const valid = !missing.length && emailFmt && !mobileLenErr && !mobileMissing && !companyEmailMissing && !tempPasswordMissing && !ctcInvalid;
+  // BUG_626 — invalid contract dates block the save too.
+  const valid = !missing.length && emailFmt && !mobileLenErr && !mobileMissing && !companyEmailMissing && !tempPasswordMissing && !ctcInvalid && !contractDatesInvalid;
 
   const plan = essPlan(f);
   // BUG_345: "Employee completes in ESS" reflects Settings > Invite — the
@@ -1008,13 +1022,17 @@ export default function AddEmployeePage() {
         ? 'Enter the temporary password (Settings → Login Credentials: HR sets manually)'
         : companyEmailMissing
           ? 'Company email is required when credentials go to the company email'
-          : mgrMissing && missing.length === 1
-            ? 'Reporting Manager is required'
-            : mobileBad
-              ? 'Mobile number must be exactly 10 digits'
-              : missing.length
-                ? `${missing.length} mandatory field${missing.length > 1 ? 's' : ''} pending${mgrMissing ? ' (Reporting Manager not selected)' : ''}`
-                : 'Enter a valid personal email', 'red');
+          : contractDatesInvalid
+            ? contractEndBeforeStart
+              ? 'Contract End Date must be after the Contract Start Date'
+              : 'Contract End Date cannot be in the past'
+            : mgrMissing && missing.length === 1
+              ? 'Reporting Manager is required'
+              : mobileBad
+                ? 'Mobile number must be exactly 10 digits'
+                : missing.length
+                  ? `${missing.length} mandatory field${missing.length > 1 ? 's' : ''} pending${mgrMissing ? ' (Reporting Manager not selected)' : ''}`
+                  : 'Enter a valid personal email', 'red');
       return;
     }
 
@@ -1069,7 +1087,7 @@ export default function AddEmployeePage() {
         reportingManager: mgrValue, // BUG_465 — never the placeholder text
         branch: f.branch,
         branchId: branchObj?.id, // BUG-01: send UUID directly
-        // Company Mapping — AUTO-BOUND to the company switcher: when a
+        // Company Mapping (BUG_496/632) — tenant-bound, no UI field: when a
         // specific company is in scope its id + name are sent so the server
         // maps THIS company to the employee; at an "all companies" scope
         // nothing is sent and the server maps the tenant default company.
@@ -1622,8 +1640,15 @@ export default function AddEmployeePage() {
               )}
               {['Contract', 'Casual', 'Apprentice', 'Consultant'].includes(f.type) && (
                 <>
-                  <Field label="Contract Start Date" req><input type="date" className="inp" value={f.contractStart || f.doj} onChange={ev('contractStart')} /></Field>
-                  <Field label="Contract End Date" req hint="Renewal reminder 30 days before"><input type="date" className="inp" value={f.contractEnd} onChange={ev('contractEnd')} /></Field>
+                  {/* BUG_626 — Contract End Date must be after the Contract Start
+                      Date and not in the past: inline errors + the save is
+                      blocked; POST /api/employees enforces the same rule. */}
+                  <Field label="Contract Start Date" req hint="Defaults to the date of joining"><input type="date" className="inp" value={f.contractStart || f.doj} onChange={ev('contractStart')} /></Field>
+                  <Field label="Contract End Date" req hint={contractEndBeforeStart ? undefined : 'After the start date · renewal reminder 30 days before'}>
+                    <input type="date" className={`inp ${contractDatesInvalid ? 'err' : ''}`} value={f.contractEnd} onChange={ev('contractEnd')} />
+                    {contractEndBeforeStart && <span className="ferr"><Icon name="alert" size={11} />Contract End Date must be after the Contract Start Date</span>}
+                    {!contractEndBeforeStart && contractEndInPast && <span className="ferr"><Icon name="alert" size={11} />Contract End Date cannot be in the past</span>}
+                  </Field>
                 </>
               )}
               {['Trainee', 'Apprentice', 'Intern'].includes(f.type) && (
@@ -1659,16 +1684,13 @@ export default function AddEmployeePage() {
             </Grid>
           </Card>
 
-          {/* 3. Company mapping — the Company field is a locked mirror of the
-              header CompanySwitcher: whichever company the switcher shows is
-              the company mapped to the created employee (companyId + the
-              primary EmployeeCompanyMapping row, resolved server-side). To
-              map another company, switch it in the header first. */}
-          <Card title={<><span className="ae-n">3</span>Company Mapping</>} sub="Company is auto-bound to your company switcher — the company shown there is mapped to this employee. Branch, plant and cost centre drive attendance, payroll and statutory mapping">
+          {/* 3. Company mapping (BUG_496/632) — the Company / Legal Entity
+              field and the "auto-bound to your company switcher" wording are
+              REMOVED: the tenant is the company, so the created employee is
+              mapped to the session's company server-side (payload.companyId).
+              Branch, plant, cost centre and posting stay. */}
+          <Card title={<><span className="ae-n">3</span>Company Mapping</>} sub="Employees are created for your own company (the tenant) — branch, plant and cost centre drive attendance, payroll and statutory mapping">
             <Grid cols={3}>
-              <Field label="Company" hint={boundCompanyId ? 'Auto-bound to your company switcher — to map a different company, switch it in the header first' : 'Company switcher is on an all-companies scope — the tenant default company will be mapped. Pick a company in the header switcher to pin one.'}>
-                <LockedInput value={companyDisplayName || 'Following the company switcher…'} hint="Bound to the company switcher" />
-              </Field>
               {/* BUG-05: Plant is now OPTIONAL — options from /api/plants */}
               <Field label="Plant" hint={plantNames.length ? 'Optional · from Company → Plants' : 'Optional · no plants configured'}>
                 <DD value={f.plant} onChange={set('plant')} options={plantOptions} placeholder="Select if applicable" />

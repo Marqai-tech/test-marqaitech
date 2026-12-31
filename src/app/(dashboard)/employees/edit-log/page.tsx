@@ -13,8 +13,9 @@ import '../emp-styles.css';
 // whose server-side formatter resolves ids to names (BUG_528), detects
 // role-change rows (BUG_529) and sanitizes photo payloads (BUG_531) before
 // anything reaches the table — no raw JSON or database ids are rendered.
-// HRMS_BUG_279 — design columns: Field, Old Value, New Value and Reference are
-// explicit columns (API payload field / oldValue / newValue / reference).
+// BUG_530 (TC-185) — the Reference column is REMOVED from the Edit Log: it
+// printed internal reference ids (e.g. cmxzo6grv0). The API still returns
+// `reference` (used for search) but no column renders it.
 
 // BUG_481 — source values include 'HR Admin edit', 'Bulk Import',
 // 'Update Request', 'Self Service', 'Onboarding', 'Employee', 'HR',
@@ -119,6 +120,9 @@ export default function EditLogPage() {
   const [sourceFilter, setSourceFilter] = useState('');
   const [employeeFilter, setEmployeeFilter] = useState('');
   const [employeeIdFilter, setEmployeeIdFilter] = useState('');
+  // BUG_451 (TC-098) — admin filters by employee, date, section AND user
+  // (who made the change).
+  const [actorFilter, setActorFilter] = useState('');
   const [daysFilter, setDaysFilter] = useState('All time');
   const [logs, setLogs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -156,7 +160,8 @@ export default function EditLogPage() {
     src: l.source || 'System',
     status: l.approvalStatus || '',
     reason: l.reason || '—',
-    // HRMS_BUG_279 — Reference column (readable request number or linked record id)
+    // BUG_530 — the API's reference stays searchable but is never rendered
+    // as a column (internal record ids must not reach the table).
     ref: l.reference ? String(l.reference) : '',
   })), [logs]);
 
@@ -165,11 +170,14 @@ export default function EditLogPage() {
     if (search.trim()) { const q = search.toLowerCase(); r = r.filter(x => `${x.by} ${x.emp} ${x.field} ${x.sec} ${x.summary} ${x.old} ${x.newVal} ${x.ref}`.toLowerCase().includes(q)); }
     if (sectionFilter) r = r.filter(x => x.sec === sectionFilter);
     if (sourceFilter) r = r.filter(x => x.src === sourceFilter);
+    if (actorFilter) r = r.filter(x => x.by === actorFilter);
     return r;
-  }, [rows, search, sectionFilter, sourceFilter]);
+  }, [rows, search, sectionFilter, sourceFilter, actorFilter]);
 
   const sections = useMemo(() => [...new Set(rows.map(r => r.sec))].filter(Boolean).sort(), [rows]);
   const sources = useMemo(() => [...new Set(rows.map(r => r.src))].filter(Boolean).sort(), [rows]);
+  // BUG_451 — "who made the change" filter options (Changed By values).
+  const actors = useMemo(() => [...new Set(rows.map(r => r.by))].filter(Boolean).sort(), [rows]);
   const employees = useMemo(() => {
     if (!isAdmin) return [] as string[];
     const seen = new Set<string>();
@@ -186,8 +194,7 @@ export default function EditLogPage() {
   };
 
   // CSV export — the change column composes the per-kind rendering as text;
-  // HRMS_BUG_279 — Field / Old Value / New Value / Reference are exported too
-  // (BUG_530 had dropped Reference; the design columns are back).
+  // BUG_530 — Reference is not exported (the column is removed from the log).
   const changeText = (r: any): string => {
     if (r.kind === 'transfer') return [r.summary, ...r.changes.map((c: any) => `${c.field}: ${c.from} → ${c.to}`)].filter(Boolean).join(' | ');
     if (r.kind === 'role_change') return `${r.summary} (${r.oldRole} → ${r.newRole})`;
@@ -197,8 +204,8 @@ export default function EditLogPage() {
 
   const downloadCsv = () => {
     try {
-      const head = ['Timestamp', 'Changed By', 'Employee', 'Section', 'Field', 'Old Value', 'New Value', 'Change', 'Source', 'Status', 'Reason', 'Reference'];
-      const lines = [head.join(',')].concat(filtered.map(r => [r.ts, r.by, r.emp, r.sec, r.field, r.old, r.newVal, changeText(r), r.src, r.status, r.reason, r.ref].map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')));
+      const head = ['Timestamp', 'Changed By', 'Employee', 'Section', 'Field', 'Old Value', 'New Value', 'Change', 'Source', 'Status', 'Reason'];
+      const lines = [head.join(',')].concat(filtered.map(r => [r.ts, r.by, r.emp, r.sec, r.field, r.old, r.newVal, changeText(r), r.src, r.status, r.reason].map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')));
       const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -217,6 +224,7 @@ export default function EditLogPage() {
         <div className="toolbar">
           <SearchBox placeholder="Search field, employee, changed by…" value={search} onChange={(e: any) => setSearch(e.target.value)} />
           {isAdmin && <Select options={employees} placeholder="All employees" value={employeeFilter} onChange={(e: any) => applyEmployeeFilter(e.target.value)} />}
+          {isAdmin && <Select options={actors} placeholder="All users" value={actorFilter} onChange={(e: any) => setActorFilter(e.target.value)} />}
           <Select options={sections} placeholder="All sections" value={sectionFilter} onChange={(e: any) => setSectionFilter(e.target.value)} />
           <Select options={sources} placeholder="All sources" value={sourceFilter} onChange={(e: any) => setSourceFilter(e.target.value)} />
           <Select options={['All time', 'Last 7 days', 'Last 30 days', 'Last 90 days']} value={daysFilter} onChange={(e: any) => setDaysFilter(e.target.value)} placeholder="All time" />
@@ -241,8 +249,8 @@ export default function EditLogPage() {
             // BUG_451 — Status (approvalStatus) and Reason columns
             { k: 'status', h: 'Status', r: (r: { status: string }) => r.status ? <Badge tone={STATUS_TONE[r.status] || 'gray'}>{statusLabel(r.status)}</Badge> : <span className="muted">—</span> },
             { k: 'reason', h: 'Reason', r: (r: { reason: string }) => <span className="xs">{r.reason}</span> },
-            // HRMS_BUG_279 — Reference column (BUG_530 removed it; the design has it back)
-            { k: 'ref', h: 'Reference', r: (r: { ref: string }) => r.ref ? <span className="mono xs">{r.ref}</span> : <span className="muted">—</span> },
+            // BUG_530 (TC-185) — no Reference column: internal record ids must
+            // not reach the Edit Log table.
           ]} rows={filtered} />
         )}
         <div className="pager">

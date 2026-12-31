@@ -417,12 +417,12 @@ export async function POST(request: Request) {
     // key presence/notifications/calls by the chat identity (Employee.id).
     // Extra JWT claims are ignored by every existing verifyToken consumer,
     // so this is backwards-compatible.
-    let linkedEmp: { id?: string; credentialsInvitedAt?: Date | null; credentialsStatus?: string | null; lifecycleStatus?: string | null } | null = null;
+    let linkedEmp: { id?: string; credentialsInvitedAt?: Date | null; credentialsStatus?: string | null; lifecycleStatus?: string | null; status?: string | null } | null = null;
     if (user.role !== 'super_admin') {
       try {
         linkedEmp = await db.employee.findFirst({
           where: { userId: user.id },
-          select: { id: true, credentialsInvitedAt: true, credentialsStatus: true, lifecycleStatus: true },
+          select: { id: true, credentialsInvitedAt: true, credentialsStatus: true, lifecycleStatus: true, status: true },
         });
         if (linkedEmp?.credentialsStatus === 'invited' && linkedEmp.credentialsInvitedAt) {
           const invitedAt = new Date(linkedEmp.credentialsInvitedAt).getTime();
@@ -580,24 +580,84 @@ export async function POST(request: Request) {
     // ─── HRMS_BUG_579 — separated-employee gate ───
     // A terminated employee whose effective / last working day is over must not
     // sign in even if the daily exit sweep has not deactivated the account yet.
-    // Tenant-aware: resolved on the tenant DB that authenticated the user.
+    // HRMS_BUG_631 — the gate MUST see the Employee record, which lives in the
+    // TENANT data DB. A sign-in that authenticated on another DB (platform
+    // mirror row, tenant DB briefly unreachable) previously ran the gate on the
+    // authenticating DB only, found no Employee row there and let a terminated
+    // employee straight into the dashboard ("Creating your onboarding status…",
+    // all modules open). The gate now also runs on the tenant data DB resolved
+    // from user.tenantId — whichever DB reports the separation blocks the login.
     try {
       const { resolveExitAccess, ACCOUNT_DEACTIVATED_BODY, markAccountDeactivated, clearAccountDeactivation } = await import('@/lib/exit-access');
-      const exit = await resolveExitAccess(db as unknown as Parameters<typeof resolveExitAccess>[0], { userId: String(user.id), role: String(user.role || '') });
-      if (exit.deactivated) {
-        // Persist the deactivation so every later check is cheap and the
-        // account shows as deactivated in HR. The still-stored session (if
-        // any) is rejected on every API through the verifyToken registry.
-        markAccountDeactivated(String(user.id));
-        if (String(user.status) === 'active') {
-          await db.user.update({ where: { id: user.id }, data: { status: 'inactive' } }).catch(() => null);
+      const gateDbs: unknown[] = [db];
+      if (user.role !== 'super_admin' && user.tenantId) {
+        const tenantDataDb = await getDbForTenantById(user.tenantId).catch(() => null);
+        if (tenantDataDb && tenantDataDb !== db) gateDbs.push(tenantDataDb);
+      }
+      let exitDeactivated = false;
+      for (const gateDb of gateDbs) {
+        const exit = await resolveExitAccess(gateDb as unknown as Parameters<typeof resolveExitAccess>[0], { userId: String(user.id), role: String(user.role || '') });
+        if (exit.deactivated) {
+          exitDeactivated = true;
+          // Persist the deactivation so every later check is cheap and the
+          // account shows as deactivated in HR (both copies — the
+          // authenticating DB and the tenant data DB — must agree, otherwise a
+          // later platform-first lookup re-activates the stale mirror). The
+          // still-stored session (if any) is rejected on every API through the
+          // verifyToken registry.
+          markAccountDeactivated(String(user.id));
+          if (String(user.status) === 'active') {
+            await db.user.update({ where: { id: user.id }, data: { status: 'inactive' } }).catch(() => null);
+            if (gateDb !== db) {
+              await (gateDb as { user: { update: (args: Record<string, unknown>) => Promise<unknown> } })
+                .user.update({ where: { id: user.id }, data: { status: 'inactive' } }).catch(() => null);
+            }
+          }
+          break;
         }
+      }
+      if (exitDeactivated) {
         trackLogin('failed', 'separated_employee');
         return NextResponse.json(ACCOUNT_DEACTIVATED_BODY, { status: 403, headers: corsHeaders() });
       }
       // A legitimate sign-in (active, not separated) clears any stale revocation entry.
       clearAccountDeactivation(String(user.id));
     } catch { /* gate lookup failed — never block a valid login on a DB hiccup */ }
+
+    // ─── HRMS_BUG_608 — first-login activation reconciliation ───
+    // A joiner with HR-issued temporary credentials (mustChangePassword=true)
+    // whose Directory status is Active but whose lifecycle is still
+    // pre-onboarding (draft / pending_joining / invitation_sent) used to land
+    // on "Account not activated": the login token carried the stale lifecycle
+    // claim and every module API 403'd while the admin side showed the employee
+    // as Active. The account activation and the lifecycle status must be the
+    // same value — reconcile the lifecycle through the canonical transition
+    // (history row + activatedAt) right here, so the token carries ls='active'
+    // and the change-password flow is not blocked by the onboarding status.
+    if (user.role !== 'super_admin' && (user as { mustChangePassword?: boolean }).mustChangePassword === true && linkedEmp?.id) {
+      const statusLower = String(linkedEmp.status || '').toLowerCase();
+      const lsLower = String(linkedEmp.lifecycleStatus || '').toLowerCase();
+      if (statusLower === 'active' && ['draft', 'pending_joining', 'invitation_sent'].includes(lsLower)) {
+        try {
+          const { transitionLifecycle } = await import('@/lib/employee-lifecycle');
+          await transitionLifecycle(
+            db as unknown as Parameters<typeof transitionLifecycle>[0],
+            linkedEmp.id,
+            'active',
+            {
+              actorUserId: String(user.id),
+              actorName: (user.name as string) || null,
+              reason: 'first_login_with_temporary_credentials',
+              remarks: 'Lifecycle reconciled to the Active employee status on first login with HR-issued credentials (HRMS_BUG_608)',
+            },
+          );
+          linkedEmp.lifecycleStatus = 'active';
+          console.log(`[Login] HRMS_BUG_608 lifecycle reconciled to active for employee ${linkedEmp.id}`);
+        } catch (reconcileErr) {
+          console.warn('[Login] HRMS_BUG_608 lifecycle reconciliation skipped:', reconcileErr instanceof Error ? reconcileErr.message : reconcileErr);
+        }
+      }
+    }
 
     // Ensure user.tenant is populated (for tenant DB users, we resolved it separately)
     if (!user.tenant && user.tenantId) {

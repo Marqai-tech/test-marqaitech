@@ -296,10 +296,12 @@ export async function assertEssActivated(
 
 /**
  * Pre-onboarding lifecycle stages that have NOT entered the HR verification /
- * approval pipeline: HR created the joiner (pending_joining) and may have sent
- * the credentials (invitation_sent). Nothing has been submitted for review.
+ * approval pipeline: HR created the joiner (pending_joining), may have sent
+ * the credentials (invitation_sent) or left the record in draft. Nothing has
+ * been submitted for review. HRMS_BUG_608 — 'draft' qualifies as well so the
+ * account activation and the lifecycle status land on the same value.
  */
-export const ESS_PRE_ONBOARDING_STATUSES = ['pending_joining', 'invitation_sent'] as const;
+export const ESS_PRE_ONBOARDING_STATUSES = ['pending_joining', 'invitation_sent', 'draft'] as const;
 
 /**
  * HRMS_BUG_292 — decides whether the joiner's FIRST-LOGIN password set

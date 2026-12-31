@@ -195,7 +195,11 @@ export default function LoginPage() {
         // joiner can use the app — force the "set new password" screen first.
         const { user } = useAuthStore.getState();
         if (user?.mustChangePassword) {
-          try { sessionStorage.setItem('tb_temp_password', password); } catch { /* ignore */ }
+          // HRMS_BUG_628 — stash the TRIMMED password: the login API trims
+          // pasted credentials before the bcrypt check, so an untrimmed stash
+          // would fail the verify on /set-new-password with "Current password
+          // is incorrect" although the email password was used.
+          try { sessionStorage.setItem('tb_temp_password', password.trim()); } catch { /* ignore */ }
           toast.success('Please set a new password to secure your account');
           router.push('/set-new-password');
           return;
