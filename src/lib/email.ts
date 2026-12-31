@@ -130,6 +130,21 @@ export function getEmailFromAddress(): string {
 }
 
 /**
+ * Check if an error is a Resend rate-limit rejection ("Too many requests",
+ * 10 req/s on the sandbox key). BUG-INT-002: interview/offer flows fire
+ * several emails within the same second and every attempt in the burst
+ * 429'd — a patient retry after the 1-second window rescues them.
+ */
+function isResendRateLimitError(message: unknown): boolean {
+  return !!message && /too many requests|rate limit/i.test(String(message));
+}
+
+/** Tiny promise sleep used by the rate-limit rescue retry. */
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
  * Check if an error is a domain / sender verification error from Resend.
  * These errors occur when the FROM address domain has not been verified in Resend.
  */
@@ -280,7 +295,24 @@ export async function sendEmail(
           // PB-FIX (2026-12): do NOT return early — a failed sandbox retry used to
           // short-circuit past the env-SMTP last resort below, so internal
           // recipients (and the QA SMTP_DEV_SINK) never got a fallback attempt.
-          if (isDomainVerificationError(result.error)) {
+          const firstErrMsg = (result.error as Record<string, unknown>)?.message?.toString() || 'Resend send failed';
+          // RATE-LIMIT RESCUE (BUG-INT-002, QA 2026-12-31): interview/offer
+          // flows legitimately fire several emails in the same second (panel
+          // invites + candidate action-required + HR copies) and the Resend
+          // key caps at 10 req/s — burst sends 429'd on the FIRST attempt AND
+          // on the mail-sink retry a few ms later, so candidate mails died
+          // completely. One patient retry ~1.3s later (the 429 window is 1s)
+          // rescues the burst without weakening honest failure semantics.
+          if (isResendRateLimitError(firstErrMsg)) {
+            console.warn(`[EmailService] ⚠️  Resend rate limit hit — retrying once after 1.3s (${recipients})`);
+            await sleepMs(1300);
+            const rlRetry = await client.emails.send({ from: sender, to, subject, html });
+            if (!rlRetry.error) {
+              console.log(`[EmailService] ✉️  Email sent to ${recipients} after rate-limit retry — Subject: "${subject}"`);
+              return { success: true, usedFallbackFrom: false };
+            }
+            resendError = (rlRetry.error as Record<string, unknown>)?.message?.toString() || firstErrMsg;
+          } else if (isDomainVerificationError(result.error)) {
             console.warn(`[EmailService] ⚠️  Domain verification failed for "${sender}".`);
             console.warn(`[EmailService] ⚠️  ADMIN ACTION REQUIRED: Verify your domain at https://resend.com/domains`);
             console.warn(`[EmailService] ⚠️  Then set RESEND_FROM_EMAIL=noreply@your-verified-domain.com`);
@@ -288,8 +320,8 @@ export async function sendEmail(
             const sb = await sendWithSandbox(client, { to: primaryTo, subject, html }, false);
             if (sb.success) return sb;
             resendError = sb.error || 'Resend sandbox send failed';
-          } else {
-            resendError = (result.error as Record<string, unknown>)?.message?.toString() || 'Resend send failed';
+          } else if (!isResendRateLimitError(firstErrMsg)) {
+            resendError = firstErrMsg;
           }
         } else {
           console.log(`[EmailService] ✉️  Email sent to ${recipients} — Subject: "${subject}" — From: "${sender}"`);

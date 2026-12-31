@@ -98,6 +98,12 @@ export async function sendTenantEmail(
   const { isInternalEmail } = await import('@/lib/email');
   const recipientList = Array.isArray(params.to) ? params.to : [params.to];
   const allInternal = recipientList.length > 0 && recipientList.every((addr) => isInternalEmail(String(addr)));
+  // BUG-INT-002 (QA 2026-12-31): this used to be declared INSIDE the
+  // tenant-SMTP else-block below, so the mail-sink error composition at the
+  // bottom of this function threw "envSmtpError is not defined" whenever the
+  // sink send itself failed (Resend 429 bursts) — masking the real cause and
+  // losing the delivery. Declared at function scope now.
+  let envSmtpError = '';
 
   // 1) Global Resend sender (breaker-aware — e.g. Resend sandbox mode only
   // delivers to the account owner, so repeated failures must not slow
@@ -156,7 +162,6 @@ export async function sendTenantEmail(
       smtpFromName: process.env.SMTP_FROM_NAME,
       smtpFromAddress: process.env.SMTP_FROM_EMAIL,
     };
-    let envSmtpError = '';
     if (envSettings.smtpHost && envSettings.smtpUsername && envSettings.smtpPassword) {
       if (!isCircuitOpen(envSmtpBreaker)) {
         try {
@@ -176,12 +181,14 @@ export async function sendTenantEmail(
           console.warn(`[NotificationCenter] Local SMTP fallback error: ${(e as Error).message} — falling through to mail sink`);
           envSmtpError = `env SMTP error: ${(e as Error).message}`;
         }
-      }
       } else {
         envSmtpError = 'env SMTP circuit open after repeated failures';
         console.warn(`[NotificationCenter] ${envSmtpError} — falling through to mail sink`);
       }
+    } else {
+      envSmtpError = 'env SMTP not configured';
     }
+  }
 
   // MAIL-SINK (QA 2026-12-31): no SMTP is configured on the server and the
   // Resend key runs in sandbox mode which delivers ONLY to its account owner
