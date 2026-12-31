@@ -22,6 +22,7 @@ import {
   validateStep,
   validateAll,
   nextLevelNumber,
+  normalizeSlaHoursInput,
   appendLevel,
   renumberLevelTitles,
   validateLevel,
@@ -892,6 +893,20 @@ test("BUG_051: proxy scope values display their request-type labels", () => {
   assert.equal(proxyScopeLabel("holiday_work"), "Holiday Work");
   /* unknown scope values pass through untouched. */
   assert.equal(proxyScopeLabel("custom-scope"), "custom-scope");
+});
+
+/* ─────────────────── BUG_055: SLA input leading zeros ─────────────────── */
+
+test("BUG_055: leading zeros are stripped from the SLA input as it is entered", () => {
+  assert.equal(normalizeSlaHoursInput("012"), "12");
+  assert.equal(normalizeSlaHoursInput("007"), "7");
+  assert.equal(normalizeSlaHoursInput("00"), "0");
+  assert.equal(normalizeSlaHoursInput("0"), "0");
+  assert.equal(normalizeSlaHoursInput("-05"), "-5");
+  /* untouched cases: already-canonical and cleared/invalid input */
+  assert.equal(normalizeSlaHoursInput("12"), "12");
+  assert.equal(normalizeSlaHoursInput("120"), "120");
+  assert.equal(normalizeSlaHoursInput(""), "");
 });
 
 /* ─────────────────── BUG_052: proxy edit form rules ─────────────────── */

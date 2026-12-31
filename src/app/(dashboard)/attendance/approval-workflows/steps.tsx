@@ -30,6 +30,7 @@ import {
   availabilitySourceLabel,
   hrFallbackRecipientLabel,
   nextLevelNumber,
+  normalizeSlaHoursInput,
   proxyScopeOptions,
   proxyScopeLabel,
   simulateRouting,
@@ -813,7 +814,14 @@ export function StepSla(p: AwStepProps) {
               max={168}
               value={draft.sla.slaHours}
               onChange={(e) => {
-                const n = Number(e.target.value);
+                /* BUG_055: remove leading zeros as the value is entered —
+                 * the parsed number goes into the draft while the field is
+                 * rewritten with the canonical text (React leaves the DOM
+                 * text alone when the value prop is unchanged, so a typed
+                 * "012" would otherwise stay visible next to a draft of 12). */
+                const t = normalizeSlaHoursInput(e.target.value);
+                if (t !== e.target.value) e.target.value = t;
+                const n = Number(t);
                 set('sla.slaHours', Number.isFinite(n) ? n : 0);
               }}
               className="w-24 h-10 px-3 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100"

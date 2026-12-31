@@ -530,6 +530,17 @@ export function validateProxyRow(px: ProxyDraft): string | undefined {
   return undefined;
 }
 
+/* ─── SLA hours input text (BUG_055) ─── */
+
+/** BUG_055: canonical text for the SLA hours input — leading zeros are
+ * stripped as the value is entered ("012" → "12", "007" → "7", "-05" →
+ * "-5"). A lone "0" (or "-0") passes through so the user can keep typing a
+ * fresh number, and an empty/bad input (type="number" yields "") is left
+ * as-is for the validator to flag. */
+export function normalizeSlaHoursInput(raw: string): string {
+  return raw.replace(/^(-?)0+(?=\d)/, "$1");
+}
+
 /* ─── validation ─── */
 
 const intFail = (v: unknown): boolean => v === null || v === undefined || Number.isNaN(Number(v)) || !Number.isFinite(Number(v));
