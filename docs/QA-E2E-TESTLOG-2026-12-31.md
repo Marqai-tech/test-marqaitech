@@ -336,3 +336,36 @@ Setup fixture (API): offer for Nisha Preboard E2E (Senior QA Lead, QA dept, 10.5
 - Build log: `[schema-sync] Done. Applied 2848 statement(s), skipped 5` — the new BGV caseNumber DO block + unique index applied cleanly (no BGV failures; 5 skips are pre-existing non-fatal).
 - DB post-deploy: zero duplicate case numbers, unique index BgvRequest_caseNumber_key present, max case BGV-2026-0010 (next will be 0011).
 - BUG-QA-UX3 guard verified LIVE on production: POST release (window open, same cutoff, <24h) → 200 notificationSkipped=true "Window is already open until 31 December 2026 — employees were notified of this release, so no duplicate notification was sent." and ZERO new Notification rows. (Note: separate same-day releases with CHANGED cutoff days still fan out by design; those pre-dated this fix.)
+
+## Module 5 re-verification sweep (2026-12-31 afternoon, production https://test-marqaitech-nine.vercel.app)
+
+Full-module live confirmation on top of sections 5.2–5.19, on the deployment serving commit e7a5a516 (native GitHub auto-deploy; READY). No new bugs found.
+
+### 5.20 API sweep (HR Admin)
+| # | Endpoint set | Expected | Actual | Status |
+|---|---|---|---|---|
+| 5.20.1 | 16 /api/onboarding/* GET endpoints (dashboard, employees, templates, template-packages, reports, settings, completion, trainings, policy-assignments, progress, pipeline, follow-ups, it-provisioning, joining-documents, documents, bgv) | Auth-gated, valid JSON | 13× 200 with data; follow-ups/it-provisioning/joining-documents 400 "employeeId required" (by design); documents 405 (POST-only route) | PASS |
+| 5.20.2 | Employees fixture presence | All E2E fixtures queryable | 66 employees incl. Nisha/Rohit/Kavya/Arjun/Manoj QA | PASS |
+
+### 5.21 UI sweep — every onboarding screen (browser)
+| # | Role | Screen | Result | Status |
+|---|---|---|---|---|
+| 5.21.1 | HR | /onboarding dashboard | 10 stat cards (Total 32 / In Progress 31…), new-hire pipeline, quick actions, Documents & BGV panel all render; 0 page errors | PASS |
+| 5.21.2 | HR | /onboarding/templates, /follow-ups, /completion, /settings, /reports | All render ("Templates & packages", "Onboarding Follow-ups", "Completion review", "Workflow configuration", "Onboarding trends"); 0 errors | PASS |
+| 5.21.3 | HR | /onboarding/list | "Employee onboarding" full workforce table: filters (department/status), search, pagination; 34 rows incl. MARQ-101→108 | PASS |
+| 5.21.4 | HR | /onboarding/employees/[id] (Nisha MARQ-108) | Profile: BGV Cleared chip, cross-refs (BGV-2026-0011), progress, checklist (39 tasks), Assets & IT tab (IT provisioning list), policy tasks | PASS |
+| 5.21.5 | HR | employee-journey sub-routes (/policies, /manager-buddy, /training, /bgv, /tasks, /joining-documents, /role-permissions, /finance) | All resolve and render; 0 errors, 0 blank pages | PASS |
+
+### 5.22 Live write-paths re-verified (UI → API → Neon DB)
+| # | Flow | Evidence | Status |
+|---|---|---|---|
+| 5.22.1 | Task lifecycle (HR): Day 7 check-in Start → Complete | pending → in_progress (DB updatedAt 12:12:45Z) → completed (12:13:44Z); UI chip + "Task completed" toast | PASS |
+| 5.22.2 | HR password reset via POST /api/employees/credentials (mode=single) | 200 "1 succeeded" (MARQ-108 → NishaE2E@123); email "failed" = known Resend-sandbox honest-delivery (BUG_483) | PASS |
+| 5.22.3 | Employee first-login after reset | Login → forced /set-new-password → password set → employee dashboard "Good afternoon, Nisha" + "Needs your attention 6" | PASS |
+| 5.22.4 | Employee self-service /onboarding/my | My Onboarding, Joining Details, Quick Actions, My Trainings, My Policies, My Checklist (39 tasks), My Assets, My Joining Documents all render | PASS |
+| 5.22.5 | Policy acknowledgement with drawn signature (Information Security Policy v1.0) | Canvas signature (4,248 inked px) → "I Acknowledge" → task "Acknowledged" + evidence "Policy read and acknowledged"; PolicyAcknowledgment row persisted (action=accepted, method=self_service, signatureData=base64 PNG) | PASS |
+
+### Notes (re-verification)
+- /onboarding/employees (bare, no id) returns 404 by design — the folder only holds the [id] dynamic route; navigation uses /onboarding/list. Not reachable via in-app links (checked).
+- Sweep produced **zero new bugs**; all previously fixed behaviours (task lifecycle, signature capture, credentials reset, forced password change) still hold on the current deployment.
+
