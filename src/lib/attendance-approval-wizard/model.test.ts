@@ -291,6 +291,26 @@ test("BUG_041: the same approver on two levels is blocked with a message", () =>
   assert.ok(validateStep("hierarchy", personDup).errors["levels.1.approverRole"]!.includes("Duplicate approver"));
 });
 
+test("BUG_042: a level added or edited via the popup survives the immediate PUT and the leave-and-return reload", () => {
+  const d = createDefaultApprovalDraft();
+  d.levels[0]!.approverRole = "reporting_manager";
+
+  /* add path: the popup's Save level appends the level, the page PUTs the
+   * chain right away, and the reload (draftFromSaved) keeps it. */
+  const added = appendLevel(d, { ...d.levels[0]!, title: "Level 2", approverRole: "hr_admin" });
+  const reloaded = draftFromSaved(buildSavePayload(added) as unknown as Record<string, unknown>);
+  assert.equal(reloaded.levels.length, 2);
+  assert.equal(reloaded.levels[1]!.title, "Level 2");
+  assert.equal(reloaded.levels[1]!.approverRole, "hr_admin");
+
+  /* edit path: the changed approver/title survive the same round-trip. */
+  const edited = { ...added, levels: added.levels.map((l, i) => (i === 0 ? { ...l, approverRole: "vp_director", title: "VP Review" } : l)) };
+  const reloaded2 = draftFromSaved(buildSavePayload(edited) as unknown as Record<string, unknown>);
+  assert.equal(reloaded2.levels[0]!.approverRole, "vp_director");
+  assert.equal(reloaded2.levels[0]!.title, "VP Review");
+  assert.equal(reloaded2.levels[1]!.approverRole, "hr_admin");
+});
+
 test("step validation: at least one request type required", () => {
   const d = createDefaultApprovalDraft();
   (d.levels[0] as ApprovalLevelDraft).approverRole = "reporting_manager";

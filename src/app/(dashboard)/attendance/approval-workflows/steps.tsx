@@ -62,6 +62,9 @@ export interface AwStepProps {
   /* BUG_040: the page persists a level deletion immediately (workflow-config
    * PUT) so the level does not reappear after leaving. */
   onDeleteLevel?: (nextDraft: ApprovalWorkflowDraft) => void;
+  /* BUG_042: the page persists a level add/edit immediately too (same PUT)
+   * so the edit survives leaving the page and returning. */
+  onSaveLevel?: (nextDraft: ApprovalWorkflowDraft) => void;
 }
 
 const ALL_ORG = { value: '', label: 'Select Organization' };
@@ -237,7 +240,11 @@ export function StepHierarchy(p: AwStepProps) {
           onChange={(patch) => {
             /* BUG_031: Save level appends the pending copy to the draft;
              * Cancel never reaches this — the copy is simply dropped. */
-            set('levels', appendLevel(draft, { ...pendingAdd, ...patch }).levels);
+            const next = appendLevel(draft, { ...pendingAdd, ...patch });
+            set('levels', next.levels);
+            /* BUG_042: the added level persists immediately so leaving
+             * the page and returning does not lose it. */
+            p.onSaveLevel?.(next);
           }}
           onClose={() => setPendingAdd(null)}
         />
@@ -250,7 +257,12 @@ export function StepHierarchy(p: AwStepProps) {
           siblings={draft.levels.filter((_, idx) => idx !== editing)}
           scope={scope}
           errors={errors}
-          onChange={(patch) => set(`levels.${editing}`, { ...draft.levels[editing]!, ...patch })}
+          onChange={(patch) => {
+            const merged = { ...draft.levels[editing]!, ...patch };
+            set(`levels.${editing}`, merged);
+            /* BUG_042: the edited level persists immediately. */
+            p.onSaveLevel?.({ ...draft, levels: draft.levels.map((l, idx) => (idx === editing ? merged : l)) });
+          }}
           onClose={() => setEditing(null)}
         />
       ) : null}

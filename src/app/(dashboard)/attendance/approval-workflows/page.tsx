@@ -277,6 +277,64 @@ function ApprovalWorkflowsContent() {
     }
   };
 
+  /* ── BUG_040/BUG_042: shared PUT of the wizard chain to workflow-config
+   * (UNIFIED fan-out included) — used by both the level-delete and the
+   * level-save persistence paths. Returns true on success. */
+  const putWorkflowConfig = async (nextDraft: ApprovalWorkflowDraft): Promise<boolean> => {
+    const payload = buildSavePayload(nextDraft);
+    const levels = payload.levels.map((l) => ({
+      level: l.level,
+      actorType: l.actorType,
+      label: l.label,
+      slaHours: l.slaHours,
+      onSla: l.onSla,
+      scope: l.scope,
+      actions: l.actions,
+      commentOnReject: l.commentOnReject,
+      mandatory: l.mandatory,
+    }));
+    const res = await fetch('/api/attendance/workflow-config', {
+      method: 'PUT',
+      headers: getSessionAuthHeaders(),
+      body: JSON.stringify({
+        requestType: nextDraft.group === 'UNIFIED' ? 'WFH' : nextDraft.group,
+        companyId: undefined,
+        name: payload.name,
+        levels,
+        rules: {
+          windowDays: 5,
+          monthlyCap: 3,
+          overCapAction: 'review',
+        },
+      }),
+    });
+    if (!res.ok) return false;
+    // UNIFIED fan-out: keep the member chains in sync
+    if (nextDraft.group === 'UNIFIED') {
+      const members = awGroupByKey('UNIFIED').members.filter((m) => m !== 'WFH');
+      await Promise.all(members.map(async (m) => {
+        try {
+          await fetch('/api/attendance/workflow-config', {
+            method: 'PUT',
+            headers: getSessionAuthHeaders(),
+            body: JSON.stringify({
+              requestType: m,
+              companyId: undefined,
+              name: payload.name,
+              levels,
+              rules: {
+                windowDays: 5,
+                monthlyCap: 3,
+                overCapAction: 'review',
+              },
+            }),
+          });
+        } catch { /* member fan-out best-effort */ }
+      }));
+    }
+    return true;
+  };
+
   /* ── BUG_040: deleting a level persists immediately (workflow-config PUT) ── */
   const deleteLevel = async (nextDraft: ApprovalWorkflowDraft) => {
     /* Skip the PUT when the remaining draft is invalid (e.g. another level
@@ -288,75 +346,39 @@ function ApprovalWorkflowsContent() {
       return;
     }
     try {
-      const payload = buildSavePayload(nextDraft);
-      const res = await fetch('/api/attendance/workflow-config', {
-        method: 'PUT',
-        headers: getSessionAuthHeaders(),
-        body: JSON.stringify({
-          requestType: nextDraft.group === 'UNIFIED' ? 'WFH' : nextDraft.group,
-          companyId: undefined,
-          name: payload.name,
-          levels: payload.levels.map((l) => ({
-            level: l.level,
-            actorType: l.actorType,
-            label: l.label,
-            slaHours: l.slaHours,
-            onSla: l.onSla,
-            scope: l.scope,
-            actions: l.actions,
-            commentOnReject: l.commentOnReject,
-            mandatory: l.mandatory,
-          })),
-          rules: {
-            windowDays: 5,
-            monthlyCap: 3,
-            overCapAction: 'review',
-          },
-        }),
-      });
-      if (!res.ok) {
-        const j = await res.json().catch(() => ({}));
-        toast.error(j.error || 'Failed to persist the deleted level');
+      const ok = await putWorkflowConfig(nextDraft);
+      if (!ok) {
+        toast.error('Failed to persist the deleted level');
         return;
-      }
-      // UNIFIED fan-out: keep the member chains in sync with the delete
-      if (nextDraft.group === 'UNIFIED') {
-        const members = awGroupByKey('UNIFIED').members.filter((m) => m !== 'WFH');
-        await Promise.all(members.map(async (m) => {
-          try {
-            await fetch('/api/attendance/workflow-config', {
-              method: 'PUT',
-              headers: getSessionAuthHeaders(),
-              body: JSON.stringify({
-                requestType: m,
-                companyId: undefined,
-                name: payload.name,
-                levels: payload.levels.map((l) => ({
-                  level: l.level,
-                  actorType: l.actorType,
-                  label: l.label,
-                  slaHours: l.slaHours,
-                  onSla: l.onSla,
-                  scope: l.scope,
-                  actions: l.actions,
-                  commentOnReject: l.commentOnReject,
-                  mandatory: l.mandatory,
-                })),
-                rules: {
-                  windowDays: 5,
-                  monthlyCap: 3,
-                  overCapAction: 'review',
-                },
-              }),
-            });
-          } catch { /* member fan-out best-effort */ }
-        }));
       }
       setBaseDraft(nextDraft);
       await loadConfig(group);
       toast.success('Level deleted');
     } catch {
       toast.error('Failed to persist the deleted level — network error');
+    }
+  };
+
+  /* ── BUG_042: saving a level (add or edit) persists immediately too —
+   * leaving the page and returning must not lose the edit. Same contract
+   * as the delete path: the PUT is skipped while the draft is invalid
+   * and the edit stays in the wizard until Save Workflow. */
+  const saveLevel = async (nextDraft: ApprovalWorkflowDraft) => {
+    if (!validateAll(nextDraft).ok) {
+      toast.error('Level saved — fix the highlighted fields and save the workflow to persist');
+      return;
+    }
+    try {
+      const ok = await putWorkflowConfig(nextDraft);
+      if (!ok) {
+        toast.error('Failed to persist the level');
+        return;
+      }
+      setBaseDraft(nextDraft);
+      await loadConfig(group);
+      toast.success('Level saved');
+    } catch {
+      toast.error('Failed to persist the level — network error');
     }
   };
 
@@ -513,6 +535,8 @@ function ApprovalWorkflowsContent() {
     draft, set, errors: errorsShown, scope,
     onAddProxy: addProxy, onDeleteProxy: deleteProxy, proxySaving,
     onDeleteLevel: deleteLevel,
+    /* BUG_042: level add/edit persists immediately, like the delete. */
+    onSaveLevel: saveLevel,
   };
 
   return (
