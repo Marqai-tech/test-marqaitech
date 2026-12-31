@@ -31,6 +31,7 @@ import {
   hrFallbackRecipientLabel,
   nextLevelNumber,
   normalizeSlaHoursInput,
+  escalationFallbackWarning,
   proxyScopeOptions,
   proxyScopeLabel,
   simulateRouting,
@@ -867,6 +868,16 @@ export function StepSla(p: AwStepProps) {
           />
         </Field>
       </div>
+
+      {/* BUG_058: the last level has no next level to escalate to when the
+       * recipient is the next level — its escalations fall back to HR, and
+       * the warning says so instead of showing nothing. */}
+      {escalationFallbackWarning(draft) ? (
+        <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-4 flex items-start gap-2">
+          <FiAlertTriangle className="w-3.5 h-3.5 mt-0.5 text-amber-500 shrink-0" />
+          <span>{escalationFallbackWarning(draft)}</span>
+        </p>
+      ) : null}
 
       {/* auto-escalate toggle (screen 7) */}
       <label className="flex items-start gap-3 px-4 py-3 mt-4 rounded-lg border border-slate-200 bg-slate-50/50 cursor-pointer">

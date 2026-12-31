@@ -26,6 +26,8 @@ import {
   AW_SLA_ESCALATION_RECIPIENTS,
   AW_SLA_ESCALATION_TRIGGERS,
   AW_SLA_NOTIFICATIONS,
+  escalationFallbackWarning,
+  ESCALATION_FALLBACK_WARNING,
   appendLevel,
   renumberLevelTitles,
   validateLevel,
@@ -935,6 +937,34 @@ test("BUG_056: every invalid SLA value shows the message — 169, -5, 2.5, abc, 
 });
 
 /* ─────────────── BUG_057: SLA settings persistence ─────────────── */
+
+test("BUG_058: next-level escalation warns about the last level (HR fallback)", () => {
+  const d = createDefaultApprovalDraft();
+  /* the QA's configuration: escalate to the next level — the last level has
+   * no next level, so the warning appears and names the HR fallback. */
+  d.sla.escalationRecipient = "next_level";
+  const w = escalationFallbackWarning(d);
+  assert.equal(w, ESCALATION_FALLBACK_WARNING);
+  assert.match(w ?? "", /HR fallback/);
+  /* a single-level chain is itself the last level — it still warns */
+  assert.equal(d.levels.length, 1);
+  assert.notEqual(escalationFallbackWarning(d), undefined);
+  /* the other recipients never warn */
+  d.sla.escalationRecipient = "hr_fallback";
+  assert.equal(escalationFallbackWarning(d), undefined);
+  d.sla.escalationRecipient = "original";
+  assert.equal(escalationFallbackWarning(d), undefined);
+  /* an empty chain has no last level to warn about */
+  d.sla.escalationRecipient = "next_level";
+  d.levels = [];
+  assert.equal(escalationFallbackWarning(d), undefined);
+  /* the escalation scenario itself falls back for the last level */
+  const e = createDefaultApprovalDraft();
+  e.sla.escalationRecipient = "next_level";
+  e.sla.autoEscalate = true;
+  const steps = simulateRouting(e, "escalation");
+  assert.ok(steps.some((s) => /HR fallback/.test(s.text)), "the simulated last-level escalation falls back to HR");
+});
 
 test("BUG_057: the chosen SLA / escalation settings survive the save round-trip", () => {
   const d = createDefaultApprovalDraft();

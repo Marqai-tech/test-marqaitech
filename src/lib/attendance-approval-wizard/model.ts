@@ -382,6 +382,23 @@ export function escalationRecipientLabel(v: string): string {
   return ESCALATION_RECIPIENT_LABELS[v] ?? ESCALATION_RECIPIENT_LABELS.next_level!;
 }
 
+/* ─── last-level escalation fallback (BUG_058) ─── */
+
+/** BUG_058: the warning shown on Step 3 when escalations are routed to the
+ * next level — the LAST level of every chain has no next level to escalate
+ * to, so its escalations fall back to the HR fallback recipient (the same
+ * fallback the preview's escalation scenario simulates). */
+export const ESCALATION_FALLBACK_WARNING =
+  "The last approval level has no next level to escalate to — its escalations fall back to the HR fallback recipient.";
+
+/** BUG_058: returns the warning when the configured recipient is the next
+ * level and the chain has a last level to escalate from; undefined when
+ * the warning does not apply (another recipient, or an empty chain). */
+export function escalationFallbackWarning(d: ApprovalWorkflowDraft): string | undefined {
+  if (d.sla.escalationRecipient !== "next_level" || d.levels.length === 0) return undefined;
+  return ESCALATION_FALLBACK_WARNING;
+}
+
 /* ─── per-level validation (edit popup Save) ─── */
 
 /** BUG_035: dropdown scope options must appear exactly once — the edit
