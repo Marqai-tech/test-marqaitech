@@ -174,12 +174,14 @@ const STAT_CARDS: Record<ReportType, StatSpec[]> = {
     { key: 'noReviewRow', label: 'Without a review', tone: 'gray' },
   ],
   login_activity: [
-    { key: 'employees', label: 'Employees with a login', tone: 'blue' },
+    { key: 'events', label: 'Login events in period', tone: 'blue' },
+    { key: 'uniqueLogins', label: 'Unique users signed in', tone: 'green' },
     { key: 'active7d', label: 'Active in last 7 days', tone: 'green' },
+    { key: 'failedAttempts', label: 'Failed attempts', tone: 'red' },
     { key: 'neverLoggedIn', label: 'Never logged in', tone: 'red' },
     { key: 'inactive31d', label: 'Inactive 31+ days', tone: 'amber' },
     { key: 'mustChangePassword', label: 'Must change password', tone: 'amber' },
-    { key: 'suspendedAccounts', label: 'Non-active accounts', tone: 'red' },
+    { key: 'suspendedAccounts', label: 'Non-active accounts', tone: 'gray' },
   ],
 };
 
@@ -191,7 +193,19 @@ const SERIES_TITLE: Record<ReportType, string> = {
   attrition: 'Exits by month',
   joiners_leavers: 'Joiners vs leavers by month',
   probation: '',
-  login_activity: '',
+  login_activity: 'Logins per day (last 30 days of the period)',
+};
+
+/** x-axis unit of each report's series — used in the chart's accessible name. */
+const SERIES_UNIT: Record<ReportType, string> = {
+  headcount: 'month',
+  department: 'month',
+  demographics: 'month',
+  turnover: 'month',
+  attrition: 'month',
+  joiners_leavers: 'month',
+  probation: 'month',
+  login_activity: 'day',
 };
 
 function fmtStat(v: number | string | undefined, format?: StatFormat): string | number {
@@ -206,9 +220,9 @@ function fmtStat(v: number | string | undefined, format?: StatFormat): string | 
 
 function statusTone(s: string): StatTone {
   const v = s.toLowerCase();
-  if (/confirmed|^active$|completed/.test(v)) return 'green';
+  if (/confirmed|^active$|completed|^success$/.test(v)) return 'green';
   if (/pending|progress|extended|no account|not created|probation/.test(v)) return 'amber';
-  if (/terminated|suspend|inactive|disabled|locked|overdue/.test(v)) return 'red';
+  if (/terminated|suspend|inactive|disabled|locked|overdue|^failed$/.test(v)) return 'red';
   return 'gray';
 }
 
@@ -238,7 +252,7 @@ function renderCell(v: CellValue | undefined, c: ReportColumn) {
 }
 
 // ─── Building blocks ─────────────────────────────────────────────────────────
-function DataTable({ columns, rows, barKey, compact }: { columns: ReportColumn[]; rows: Array<Record<string, CellValue>>; barKey?: string; compact?: boolean }) {
+function DataTable({ columns, rows, barKey, compact, emptyText }: { columns: ReportColumn[]; rows: Array<Record<string, CellValue>>; barKey?: string; compact?: boolean; emptyText?: string }) {
   const total = barKey ? Math.max(1, ...rows.map((r) => Number(r[barKey]) || 0)) : 0;
   const cols = columns.map((c) => ({
     k: c.key,
@@ -262,7 +276,7 @@ function DataTable({ columns, rows, barKey, compact }: { columns: ReportColumn[]
       <div className="tbl-wrap">
         <table className="tbl">
           <thead><tr>{columns.map((c) => <th key={c.key} style={{ textAlign: c.align }}>{c.label}</th>)}</tr></thead>
-          <tbody><tr><td colSpan={columns.length} className="rep-empty">Not available</td></tr></tbody>
+          <tbody><tr><td colSpan={columns.length} className="rep-empty">{emptyText || 'Not available'}</td></tr></tbody>
         </table>
       </div>
     );
@@ -279,29 +293,45 @@ function BreakdownTable({ section }: { section: BreakdownSection }) {
   );
 }
 
-function BarChart({ series, labels, kind }: { series: SeriesPoint[]; labels: { a: string; b: string }; kind: 'pair' | 'single' }) {
-  const max = Math.max(1, ...series.map((p) => Math.max(p.a, kind === 'pair' ? p.b : 0)));
+/**
+ * Generic series chart.
+ *   pair    — two bars side by side per point (joiners vs leavers), optional net number
+ *   single  — one bar + a secondary number (headcount + net change)
+ *   stacked — `b` stacked on top of `a` (daily logins with failed attempts on top)
+ * Dense series (daily, > 16 points) switch to narrow columns and thin the x labels.
+ */
+function BarChart({ series, labels, kind, unit = 'month' }: { series: SeriesPoint[]; labels: { a: string; b: string }; kind: 'pair' | 'single' | 'stacked'; unit?: string }) {
+  const stacked = kind === 'stacked';
+  const max = Math.max(1, ...series.map((p) => (stacked ? p.a + Math.max(0, p.b) : Math.max(p.a, kind === 'pair' ? p.b : 0))));
+  const dense = series.length > 16;
+  const labelStep = Math.max(1, Math.ceil(series.length / 12));
+  const heightOf = (n: number) => (n > 0 ? Math.max(3, (n / max) * 120) : 0);
   return (
-    <div className="rep-chart" role="img" aria-label={`${labels.a} and ${labels.b} by month`}>
+    <div className="rep-chart" role="img" aria-label={`${labels.a}${kind === 'pair' || stacked ? ` and ${labels.b}` : ''} by ${unit}`}>
       <div className="rep-legend">
         <span><i className="a" />{labels.a}</span>
-        {kind === 'pair' && <span><i className="b" />{labels.b}</span>}
+        {(kind === 'pair' || stacked) && <span><i className="b" />{labels.b}</span>}
         {kind === 'single' && <span><i className="d" />{labels.b}</span>}
       </div>
-      <div className="jl-chart rep-bars">
-        {series.map((p) => {
-          const delta = kind === 'pair' ? p.net : p.b;
+      <div className={`jl-chart rep-bars${dense ? ' dense' : ''}`}>
+        {series.map((p, i) => {
+          const showA = p.a > 0;
+          const showB = p.b > 0;
+          const delta = kind === 'pair' ? p.net : kind === 'single' ? p.b : undefined;
+          const title = `${p.label} · ${labels.a}: ${p.a} · ${labels.b}: ${p.b}`;
           return (
-            <div key={p.label} className="jl-col" title={`${p.label} · ${labels.a}: ${p.a} · ${labels.b}: ${p.b}`}>
-              <span className="rep-val">{p.a}</span>
-              <div className="jl-bars">
-                <i className="g" style={{ height: Math.max(2, (p.a / max) * 120) }} />
-                {kind === 'pair' && <i className="r" style={{ height: Math.max(2, (p.b / max) * 120) }} />}
+            <div key={p.label} className="jl-col" title={title}>
+              <span className="rep-val">{(kind === 'pair' || stacked) ? (showA ? p.a : '') : p.a}</span>
+              <div className={`jl-bars${stacked ? ' stack' : ''}`}>
+                {showA && <i className="g" style={{ height: heightOf(p.a) }} />}
+                {kind === 'pair' && showB && <i className="r" style={{ height: heightOf(p.b) }} />}
+                {stacked && showB && <i className="r" style={{ height: heightOf(p.b) }} />}
               </div>
               {delta !== undefined && (
                 <span className={`rep-net ${delta > 0 ? 'pos' : delta < 0 ? 'neg' : ''}`}>{delta > 0 ? '+' : ''}{String(delta).replace('-', '−')}</span>
               )}
-              <span>{p.label}</span>
+              {stacked && <span className={`rep-net rep-failed${showB ? ' neg' : ''}`}>{showB ? `${p.b} failed` : ''}</span>}
+              <span>{i % labelStep === 0 || i === series.length - 1 ? p.label : ''}</span>
             </div>
           );
         })}
@@ -483,16 +513,17 @@ export default function ReportsPage() {
               {data.series && data.seriesLabels && SERIES_TITLE[type] && (
                 <section className="rep-section" aria-label={SERIES_TITLE[type]}>
                   <h4>{SERIES_TITLE[type]}</h4>
-                  <BarChart series={data.series} labels={data.seriesLabels} kind={data.seriesKind || 'pair'} />
+                  <BarChart series={data.series} labels={data.seriesLabels} kind={data.seriesKind || 'pair'} unit={SERIES_UNIT[type]} />
                 </section>
               )}
 
               <section className="rep-section" aria-label={`${meta.title} details`}>
-                <h4>Details</h4>
-                <div className="rep-scroll"><DataTable columns={data.columns} rows={data.rows} barKey="headcount" /></div>
+                <h4>{data.tableTitle || 'Details'}</h4>
+                <div className="rep-scroll"><DataTable columns={data.columns} rows={data.rows} barKey="headcount" emptyText={data.emptyText} /></div>
               </section>
 
-              {data.breakdown?.map((b) => <BreakdownTable key={b.key} section={b} />)}
+              {/* chartOnly sections (e.g. the daily login counts) are exported with the workbook but drawn as the chart above */}
+              {data.breakdown?.filter((b) => !b.chartOnly).map((b) => <BreakdownTable key={b.key} section={b} />)}
 
               {data.notes.map((n) => <p key={n} className="rep-note"><Icon name="info" size={13} /> {n}</p>)}
               <div className="rep-foot muted xs">

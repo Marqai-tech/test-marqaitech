@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import { getPlatformDb, getDbForTenant } from '@/lib/tenant-db';
 import { createToken, REMEMBER_TOKEN_TTL, SESSION_TOKEN_TTL } from '@/lib/auth';
 import { getHiddenSlugsForRequest } from '@/lib/tenant-filter';
@@ -6,6 +6,7 @@ import { sendEmail } from '@/lib/email';
 import { sendSms, isSmsConfigured } from '@/lib/sms';
 import { createHash } from 'crypto';
 import { buildBrandedEmailForTenant } from '@/lib/tenant-branding';
+import { recordLoginEvent, loginRequestMeta } from '@/lib/login-activity';
 
 /**
  * Task 141 — Mobile OTP sign-in (design: "Verify your number").
@@ -306,6 +307,29 @@ export async function POST(request: Request) {
       );
     }
 
+    // HRMS QA — Login Activity report: every OTP sign-in (success / wrong code) is
+    // a row in the "LoginActivity" history table of this tenant DB. Best-effort
+    // and after the response — the employee is resolved from the userId by the report.
+    const otpMeta = loginRequestMeta(request);
+    const trackOtpLogin = (outcome: 'success' | 'failed', reason?: string) => {
+      after(async () => {
+        try {
+          await recordLoginEvent(db, {
+            userId: String(user.id),
+            email: user.email ?? null,
+            userName: user.name ?? null,
+            method: 'otp',
+            outcome,
+            reason: reason ?? null,
+            ip: otpMeta.ip,
+            userAgent: otpMeta.userAgent,
+          });
+        } catch (e) {
+          console.error('[OTP] Failed to record login history (non-fatal):', e);
+        }
+      });
+    };
+
     await ensureOtpTable(db);
 
     // ─── REQUEST ───
@@ -437,6 +461,7 @@ export async function POST(request: Request) {
       if (sha256(`${code}:${user.id}`) !== String(row.codeHash)) {
         await db.$executeRawUnsafe(`UPDATE "LoginOtp" SET "attempts" = "attempts" + 1 WHERE "id" = $1`, row.id);
         const left = OTP_MAX_ATTEMPTS - (Number(row.attempts) + 1);
+        trackOtpLogin('failed', 'otp_mismatch');
         return NextResponse.json(
           { error: left > 0 ? `Incorrect code — ${left} attempt${left === 1 ? '' : 's'} left.` : 'Too many wrong attempts — request a new code.', code: 'OTP_MISMATCH' },
           { status: 401, headers: corsHeaders() },
@@ -500,6 +525,8 @@ export async function POST(request: Request) {
           data: { userId: user.id, action: 'LOGIN', module: 'auth', details: `User ${user.email} logged in via mobile OTP` },
         });
       } catch (_) {}
+      // HRMS QA — Login Activity report: OTP sign-ins are history rows too (method 'otp').
+      trackOtpLogin('success');
 
       return NextResponse.json(
         {

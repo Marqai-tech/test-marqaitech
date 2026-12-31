@@ -3,6 +3,7 @@ import { getPlatformDb, getDbForTenant, getDbForTenantById } from '@/lib/tenant-
 import { verifyPassword, createToken, hashPassword, REMEMBER_TOKEN_TTL, SESSION_TOKEN_TTL, authTokenCookieHeader } from '@/lib/auth';
 import { getHiddenSlugsForRequest, isTestPlatformHost, isLocalDevHost } from '@/lib/tenant-filter';
 import { isPersonalEmail } from '@/lib/validators';
+import { recordLoginEvent, loginRequestMeta, type LoginHistoryDb } from '@/lib/login-activity';
 
 function corsHeaders() {
   return {
@@ -440,6 +441,39 @@ export async function POST(request: Request) {
       } catch { /* best-effort — don't block self-heal if Employee lookup fails */ }
     }
 
+    // ─── HRMS QA — Login Activity report: login history ───────────────────
+    // Every sign-in below (successful AND failed, once the user is identified)
+    // writes one row into the runtime table "LoginActivity". The Employees →
+    // Reports page reads the tenant DB (getDb(request)), so the row goes to the
+    // DB that authenticated the user when that is a tenant DB (the same client),
+    // otherwise to the user's tenant data DB — super admins stay on the platform
+    // DB. Writes run after the response and are best-effort: they can never
+    // break or delay a sign-in.
+    const loginMeta = loginRequestMeta(request);
+    const loginHistoryDb = async (): Promise<LoginHistoryDb> => {
+      if (db !== platformDb || user.role === 'super_admin' || !user.tenantId) return db;
+      return getDbForTenantById(user.tenantId).catch(() => db);
+    };
+    const trackLogin = (outcome: 'success' | 'failed', reason?: string) => {
+      after(async () => {
+        try {
+          await recordLoginEvent(await loginHistoryDb(), {
+            userId: String(user.id),
+            employeeId: linkedEmp?.id ?? null,
+            email: user.email ?? null,
+            userName: user.name ?? null,
+            method: 'password',
+            outcome,
+            reason: reason ?? null,
+            ip: loginMeta.ip,
+            userAgent: loginMeta.userAgent,
+          });
+        } catch (e) {
+          console.error('[Login] Failed to record login history (non-fatal):', e);
+        }
+      });
+    };
+
     // Task 134 post-deploy fix: the heal must never defeat a REAL password.
     // It now fires ONLY when the stored value is not a valid bcrypt hash at
     // all (corrupt legacy seed rows). Any properly hashed password — an
@@ -501,6 +535,7 @@ export async function POST(request: Request) {
     // realize they should use the password from the invite email, not the
     // standard seed password.
     if (!isValid && recentlyInvited) {
+      trackLogin('failed', 'invalid_password');
       return NextResponse.json(
         {
           error: 'Invalid email or password. Your account was recently invited (within the last hour) — please use the password from the invite email (check spam folder if you can\'t find it). If you don\'t have the invite email, wait 1 hour after the invite was sent and try again with your standard password, or ask an admin to re-send the invite.',
@@ -514,6 +549,7 @@ export async function POST(request: Request) {
     if (!isValid) {
       // Task 61 diagnostic — confirms self-healing was skipped and the
       // recently-invited check ran but didn't match (user not recently invited)
+      trackLogin('failed', 'invalid_password');
       return NextResponse.json(
         {
           error: 'Invalid email, employee ID, or password',
@@ -534,6 +570,7 @@ export async function POST(request: Request) {
       // deactivated account ("Your account is deactivated"); the still-stored
       // session is rejected on every API through the verifyToken registry.
       try { const { markAccountDeactivated } = await import('@/lib/exit-access'); markAccountDeactivated(String(user.id)); } catch { /* registry is best-effort */ }
+      trackLogin('failed', 'account_deactivated');
       return NextResponse.json(
         { error: 'Your account is deactivated. Please contact your administrator.', code: 'ACCOUNT_DEACTIVATED' },
         { status: 403, headers: corsHeaders() }
@@ -555,6 +592,7 @@ export async function POST(request: Request) {
         if (String(user.status) === 'active') {
           await db.user.update({ where: { id: user.id }, data: { status: 'inactive' } }).catch(() => null);
         }
+        trackLogin('failed', 'separated_employee');
         return NextResponse.json(ACCOUNT_DEACTIVATED_BODY, { status: 403, headers: corsHeaders() });
       }
       // A legitimate sign-in (active, not separated) clears any stale revocation entry.
@@ -609,6 +647,7 @@ export async function POST(request: Request) {
       const userDomain = tenantSlugForUser
         ? `https://${tenantSlugForUser}.3boxeshrms.com/login`
         : 'your organization\'s login page';
+      trackLogin('failed', 'wrong_domain');
       return NextResponse.json(
         {
           error: `This login page is for platform super admins only. Please log in at ${userDomain}.`,
@@ -621,6 +660,7 @@ export async function POST(request: Request) {
 
     // Rule 1: Super admin on tenant subdomain (not demo) — reject
     if (user.role === 'super_admin' && tenantSlug && !isDemoDomain && !isTestPlatformSite) {
+      trackLogin('failed', 'wrong_domain');
       return NextResponse.json(
         { error: 'Super admin login is only available at 3boxeshrms.com/login. Please use the platform login page.' },
         { status: 403, headers: corsHeaders() }
@@ -629,6 +669,7 @@ export async function POST(request: Request) {
 
     // Rule 2: Non-super-admin on wrong tenant subdomain — reject
     if (subdomainTenantId && user.role !== 'super_admin' && user.tenantId !== subdomainTenantId) {
+      trackLogin('failed', 'wrong_tenant');
       return NextResponse.json(
         { error: 'You do not have access to this organization. Please use your organization\'s login page.' },
         { status: 403, headers: corsHeaders() }
@@ -671,6 +712,7 @@ export async function POST(request: Request) {
               });
             } catch { /* best effort */ }
 
+            trackLogin('failed', 'trial_expired');
             return NextResponse.json(
               {
                 error: 'Your 15-day free trial has expired. Please contact 3Boxes HRMS support to continue with a subscription plan.',
@@ -681,6 +723,7 @@ export async function POST(request: Request) {
             );
           }
         } else if (tenant?.status === 'expired') {
+          trackLogin('failed', 'trial_expired');
           return NextResponse.json(
             {
               error: 'Your trial access has expired. Please contact 3Boxes HRMS support to activate your subscription.',
@@ -710,8 +753,6 @@ export async function POST(request: Request) {
       persistSession ? REMEMBER_TOKEN_TTL : SESSION_TOKEN_TTL,
     );
 
-    const loginIp = request.headers.get('x-forwarded-for') || null;
-    const loginUa = request.headers.get('user-agent') || null;
     const loginUser = {
       id: user.id,
       email: user.email,
@@ -732,17 +773,21 @@ export async function POST(request: Request) {
       } catch (e) {
         console.error('Failed to update lastLogin:', e);
       }
+      // HRMS QA — the sign-in history row (replaces the legacy loginActivity.create
+      // that only had userId/action/ip and lived in whatever DB authenticated).
       try {
-        await authDb.loginActivity.create({
-          data: {
-            userId: loginUser.id,
-            action: 'login',
-            ip: loginIp,
-            userAgent: loginUa,
-          },
+        await recordLoginEvent(await loginHistoryDb(), {
+          userId: loginUser.id,
+          employeeId: linkedEmp?.id ?? null,
+          email: loginUser.email,
+          userName: loginUser.name,
+          method: 'password',
+          outcome: 'success',
+          ip: loginMeta.ip,
+          userAgent: loginMeta.userAgent,
         });
       } catch (e) {
-        console.error('Failed to create loginActivity:', e);
+        console.error('Failed to record login history:', e);
       }
 
       if (loginUser.role !== 'super_admin') {
@@ -806,8 +851,8 @@ export async function POST(request: Request) {
             action: 'LOGIN',
             module: 'auth',
             details: `User ${loginUser.email} logged in`,
-            ip: loginIp,
-            userAgent: loginUa,
+            ip: loginMeta.ip,
+            userAgent: loginMeta.userAgent,
           },
         });
       } catch (e) {

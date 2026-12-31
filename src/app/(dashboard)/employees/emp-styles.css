@@ -737,6 +737,16 @@ button.exp:disabled{opacity:.5;cursor:not-allowed}
 .rep-legend i.a,.rep-legend i.d{background:var(--g2)}.rep-legend i.b{background:#f87171}
 .rep-bars{gap:18px;padding:6px 16px 0;overflow-x:auto;min-height:160px}
 .rep-bars .jl-col{min-width:44px}
+/* Dense daily series (Login Activity): narrow columns so 30 days fit, labels thinned by the chart */
+.rep-bars.dense{gap:6px;padding:6px 10px 0}
+.rep-bars.dense .jl-col{min-width:24px;gap:4px}
+.rep-bars.dense .jl-col>span:last-child{white-space:nowrap}
+.rep-bars.dense .jl-bars i{width:16px}
+/* Stacked variant: failed attempts on top of successful logins, one column per point */
+.jl-bars.stack{flex-direction:column;justify-content:flex-end;gap:1px}
+.jl-bars.stack i{border-radius:0}
+.jl-bars.stack i:last-child{border-radius:4px 4px 0 0}
+.rep-failed.neg{color:#b91c1c;font-weight:600}
 .rep-val{font-size:11px;font-weight:700;color:var(--tx);padding-bottom:0}
 .rep-net{font-size:10.5px;color:var(--mu);padding-bottom:0}
 .rep-net.pos{color:#15803d}.rep-net.neg{color:#b91c1c}

@@ -1,6 +1,7 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import { getPlatformDb, getDbForTenant, getDbForTenantById } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders, authTokenCookieHeader } from '@/lib/auth';
+import { recordLoginEvent, loginRequestMeta } from '@/lib/login-activity';
 
 function corsHeaders() {
   return {
@@ -41,12 +42,15 @@ export async function POST(request: Request) {
     // so we can update lastLogout and create loginActivity in the right place.
     const platformDb = getPlatformDb();
     let db = platformDb;
+    const userSelect = { id: true, email: true, name: true } as const;
+    let dbUser: { id: string; email: string | null; name: string | null } | null = null;
 
     // Try platform DB first
     const platformUser = await platformDb.user.findUnique({
       where: { id: userId },
-      select: { id: true },
+      select: userSelect,
     });
+    dbUser = platformUser;
 
     if (!platformUser) {
       // Try tenant DB
@@ -60,10 +64,11 @@ export async function POST(request: Request) {
         if (tenantDb) {
           const tenantUser = await tenantDb.user.findUnique({
             where: { id: userId },
-            select: { id: true },
+            select: userSelect,
           });
           if (tenantUser) {
             db = tenantDb;
+            dbUser = tenantUser;
           }
         }
       } catch (e) {
@@ -80,18 +85,34 @@ export async function POST(request: Request) {
       console.error('[Logout] Failed to update lastLogout (non-fatal):', e);
     }
 
-    try {
-      await db.loginActivity.create({
-        data: {
+    // HRMS QA — Login Activity report: the sign-out is one more history row,
+    // written to the DB the report reads (tenant DB; platform DB for super
+    // admins) — same resolution as the sign-in in /api/auth/login. Best-effort,
+    // after the response: a failed write must never break the logout.
+    const historyDb = db !== platformDb || decoded.role === 'super_admin' || !tenantId
+      ? db
+      : await getDbForTenantById(tenantId).catch(() => db);
+    const historyUser = dbUser;
+    const meta = loginRequestMeta(request);
+    after(async () => {
+      try {
+        const employeeId = typeof decoded.employeeId === 'string' && decoded.employeeId
+          ? decoded.employeeId
+          : (await db.employee.findFirst({ where: { userId }, select: { id: true } }).catch(() => null))?.id ?? null;
+        await recordLoginEvent(historyDb, {
           userId,
-          action: 'logout',
-          ip: request.headers.get('x-forwarded-for') || null,
-          userAgent: request.headers.get('user-agent') || null,
-        },
-      });
-    } catch (e) {
-      console.error('[Logout] Failed to create loginActivity (non-fatal):', e);
-    }
+          employeeId,
+          email: historyUser?.email ?? null,
+          userName: historyUser?.name ?? null,
+          method: 'logout',
+          outcome: 'success',
+          ip: meta.ip,
+          userAgent: meta.userAgent,
+        });
+      } catch (e) {
+        console.error('[Logout] Failed to record login history (non-fatal):', e);
+      }
+    });
 
     return NextResponse.json(
       { message: 'Logged out successfully' },
