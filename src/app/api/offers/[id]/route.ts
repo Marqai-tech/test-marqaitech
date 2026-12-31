@@ -244,10 +244,17 @@ export async function PATCH(
     if (joiningDate !== undefined) updateData.joiningDate = joiningDate ? new Date(joiningDate) : null;
     if (probationPeriod !== undefined) {
       // Coerce to integer — accept "6 months", 90, "90 days", etc.
+      // BUG-INT-003 (QA 2026-12-31): this PATCH previously stripped the unit
+      // ("6 months" → 6 DAYS) — the same silent-unit-strip bug the POST route
+      // already fixed (see offers/route.ts: probation is stored in DAYS).
+      // Unit-aware coercion aligned with POST: "6 months" → 180, "90 days"
+      // → 90, bare 6 → 6 days.
       if (typeof probationPeriod === 'number') updateData.probationPeriod = probationPeriod;
       else {
-        const m = String(probationPeriod).match(/(\d+)/);
-        updateData.probationPeriod = m ? parseInt(m[1], 10) : 90;
+        const s = String(probationPeriod).toLowerCase();
+        const m = s.match(/(\d+)/);
+        const n = m ? parseInt(m[1], 10) : 90;
+        updateData.probationPeriod = /month/.test(s) ? n * 30 : n;
       }
     }
     // 2026-11 gap fix: the Create Offer wizard re-sends templateId on every
