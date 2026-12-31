@@ -169,50 +169,75 @@ export async function POST(req: NextRequest) {
     }
     const instructionsSafe = String(instructions || '').slice(0, 1000) || null;
 
-    const caseNumber = await nextCaseNumber(db);
+    let caseNumber = await nextCaseNumber(db);
     const reqId = `bgv-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
 
     // ── Transactional creation with duplicate guard.
     // Lock any existing rows for this candidate (serializes concurrent HR
     // clicks), re-check for an active case, then insert. The partial unique
     // index is the final backstop.
+    //
+    // BUG-BGV-007: two concurrent HR clicks on DIFFERENT candidates can draw
+    // the same case number (the numbering read happens outside the row lock).
+    // The unique index "BgvRequest_caseNumber_key" rejects the loser; retry a
+    // few times with a freshly drawn number instead of failing the request.
     try {
-      await db.$transaction(async (tx: any) => {
-        const existing = await tx.$queryRawUnsafe(
-          `SELECT "id","status" FROM "BgvRequest"
-            WHERE "candidateEmail"=$1 AND "status" NOT IN (${'\'' + BGV_TERMINAL_STATUSES.join('\',\'') + '\''})
-            ORDER BY "createdAt" DESC LIMIT 1 FOR UPDATE`,
-          candidateEmail,
-        );
-        if (existing.length > 0) {
-          throw Object.assign(new Error('An active BGV case already exists for this candidate'), { code: 'DUPLICATE_ACTIVE' });
-        }
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await db.$transaction(async (tx: any) => {
+            const existing = await tx.$queryRawUnsafe(
+              `SELECT "id","status" FROM "BgvRequest"
+                WHERE "candidateEmail"=$1 AND "status" NOT IN (${'\'' + BGV_TERMINAL_STATUSES.join('\',\'') + '\''})
+                ORDER BY "createdAt" DESC LIMIT 1 FOR UPDATE`,
+              candidateEmail,
+            );
+            if (existing.length > 0) {
+              throw Object.assign(new Error('An active BGV case already exists for this candidate'), { code: 'DUPLICATE_ACTIVE' });
+            }
 
-        await tx.$executeRawUnsafe(
-          `INSERT INTO "BgvRequest" ("id","candidateEmail","candidateName","preboardingCandidateId","vendorCompanyId","initiatedByHRId","status","caseNumber","dueDate","instructions","checks","createdAt","updatedAt")
-           VALUES ($1,$2,$3,$4,$5,$6,'awaiting_assignment',$7,$8,$9,$10,NOW(),NOW())`,
-          reqId, candidateEmail, pb.candidateName || null, preboardingCandidateId, vendorCompanyId, auth.userId,
-          caseNumber, due, instructionsSafe, JSON.stringify(cleanChecks),
-        );
+            await tx.$executeRawUnsafe(
+              `INSERT INTO "BgvRequest" ("id","candidateEmail","candidateName","preboardingCandidateId","vendorCompanyId","initiatedByHRId","status","caseNumber","dueDate","instructions","checks","createdAt","updatedAt")
+               VALUES ($1,$2,$3,$4,$5,$6,'awaiting_assignment',$7,$8,$9,$10,NOW(),NOW())`,
+              reqId, candidateEmail, pb.candidateName || null, preboardingCandidateId, vendorCompanyId, auth.userId,
+              caseNumber, due, instructionsSafe, JSON.stringify(cleanChecks),
+            );
 
-        for (const c of cleanChecks) {
-          const checkId = `chk-${Date.now()}-${Math.random().toString(36).slice(2,6)}`;
-          await tx.$executeRawUnsafe(
-            `INSERT INTO "BgvCheck" ("id","bgvRequestId","checkType","checkLabel","status","createdAt","updatedAt") VALUES ($1,$2,$3,$4,'pending',NOW(),NOW())`,
-            checkId, reqId, c.type, c.label,
-          );
-        }
+            for (const c of cleanChecks) {
+              const checkId = `chk-${Date.now()}-${Math.random().toString(36).slice(2,6)}`;
+              await tx.$executeRawUnsafe(
+                `INSERT INTO "BgvCheck" ("id","bgvRequestId","checkType","checkLabel","status","createdAt","updatedAt") VALUES ($1,$2,$3,$4,'pending',NOW(),NOW())`,
+                checkId, reqId, c.type, c.label,
+              );
+            }
 
-        for (const doc of approvedDocs) {
-          const shareId = `sh-${Date.now()}-${Math.random().toString(36).slice(2,6)}`;
-          await tx.$executeRawUnsafe(
-            `INSERT INTO "BgvDocumentShare" ("id","bgvRequestId","onboardingDocumentId","documentType","documentLabel","fileUrl","sharedById")
-             VALUES ($1,$2,$3,$4,$5,NULL,$6)`,
-            shareId, reqId, doc.id, doc.documentType || null, doc.documentLabel || null, auth.userId,
-          );
+            for (const doc of approvedDocs) {
+              const shareId = `sh-${Date.now()}-${Math.random().toString(36).slice(2,6)}`;
+              await tx.$executeRawUnsafe(
+                `INSERT INTO "BgvDocumentShare" ("id","bgvRequestId","onboardingDocumentId","documentType","documentLabel","fileUrl","sharedById")
+                 VALUES ($1,$2,$3,$4,$5,NULL,$6)`,
+                shareId, reqId, doc.id, doc.documentType || null, doc.documentLabel || null, auth.userId,
+              );
+            }
+          });
+          break; // transaction committed — done
+        } catch (txError: any) {
+          // Unique violation on caseNumber under a concurrent draw: redraw and retry.
+          if (attempt < 3 && (txError?.code === '23505' || /bgvrequest_casenumber_key/i.test(String(txError?.message || '')))) {
+            caseNumber = await nextCaseNumber(db);
+            continue;
+          }
+          throw txError;
         }
-      });
+      }
     } catch (txError: any) {
+      if (/bgvrequest_casenumber_key/i.test(String(txError?.message || ''))) {
+        // 4 redraws all collided — statistically impossible, but keep the
+        // message honest instead of claiming a duplicate ACTIVE case.
+        return NextResponse.json(
+          { error: 'Could not allocate a unique BGV case number. Please retry.', code: 'CASE_NUMBER_COLLISION' },
+          { status: 503, headers: CORS },
+        );
+      }
       if (txError?.code === 'DUPLICATE_ACTIVE' || String(txError?.message || '').includes('bgvrequest_active_candidateemail_key') || txError?.code === 'P2002') {
         return NextResponse.json(
           { error: 'An active BGV case already exists for this candidate.', code: 'DUPLICATE_ACTIVE' },

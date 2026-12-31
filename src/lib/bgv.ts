@@ -217,12 +217,25 @@ export async function notifyBgvEvent(args: NotifyArgs): Promise<void> {
 
 /* ─────────────────────────── case numbers ─────────────────────────── */
 
-/** Next case number in the form BGV-YYYY-NNNN (per tenant DB). */
+/**
+ * Next case number in the form BGV-YYYY-NNNN (per tenant DB).
+ *
+ * BUG-BGV-007: this used to be COUNT(*)+1, which REUSES numbers as soon as
+ * any row is deleted (QA deleted BGV-2026-0005 → count fell back to 7 → the
+ * next case got a duplicate BGV-2026-0008). MAX(suffix)+1 is monotonic: it
+ * never goes backwards when rows disappear, and stays correct across year
+ * boundaries. The unique index "BgvRequest_caseNumber_key" (schema-sync) is
+ * the final guard; /api/bgv/initiate retries on a unique violation.
+ */
 export async function nextCaseNumber(db: any): Promise<string> {
   const year = new Date().getFullYear();
   try {
     const rows = await db.$queryRawUnsafe(
-      `SELECT COUNT(*)::int AS n FROM "BgvRequest" WHERE "caseNumber" LIKE $1`,
+      // SUBSTRING FROM 10 strips 'BGV-YYYY-'; the regex guard skips legacy
+      // fallback numbers (base36 Date.now()) that cannot cast to int.
+      `SELECT COALESCE(MAX(SUBSTRING("caseNumber" FROM 10)::int), 0) AS n
+         FROM "BgvRequest"
+        WHERE "caseNumber" LIKE $1 AND "caseNumber" ~ '^BGV-[0-9]{4}-[0-9]+$'`,
       `BGV-${year}-%`,
     ) as { n: number }[];
     const next = (rows?.[0]?.n || 0) + 1;

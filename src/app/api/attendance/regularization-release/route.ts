@@ -116,6 +116,32 @@ export async function POST(request: Request) {
     }
 
     // ── Release: notify every active user (in-app/mobile + email) ──
+    // BUG-QA-UX3 (notification storm): every 'release' click used to fan out
+    // 60+ in-app + email notifications, even when the window was ALREADY
+    // open with the same cut-off — a QA run with 4 releases produced 240
+    // notifications in 7 minutes. Idempotency guard: when the window is
+    // already open, the cut-off day is unchanged, and the previous release
+    // was within the last 24h, skip the mass re-notification and say so.
+    // Deliberate re-releases (window was closed, cut-off day changed, or
+    // >24h since the last release) still notify everyone.
+    const alreadyOpenSameCutoff =
+      Boolean(previous?.released) &&
+      Number(previous?.payrollCutoffDay) === Number(cutoffDay) &&
+      previous?.releasedAt
+      && (Date.now() - new Date(previous.releasedAt).getTime()) < 24 * 60 * 60 * 1000;
+    if (alreadyOpenSameCutoff) {
+      const window = await getRegularizationWindow(db, tenantId);
+      const untilLabel = window.cutoffDate
+        ? new Date(window.cutoffDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Kolkata' })
+        : 'HR closes the window';
+      return ok({
+        ...window,
+        payrollCutoffDayDefault: await getTenantPayrollCutoffDay(db, tenantId),
+        notificationSkipped: true,
+        message: `Window is already open until ${untilLabel} — employees were notified of this release, so no duplicate notification was sent.`,
+      });
+    }
+
     const users = await db.user.findMany({
       where: { tenantId, status: 'active' },
       select: { id: true, email: true, name: true },

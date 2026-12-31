@@ -175,6 +175,39 @@ async function main() {
 
     // ─── BgvRequest: caseNumber + rework + optimistic version ───
     `ALTER TABLE "BgvRequest" ADD COLUMN IF NOT EXISTS "caseNumber" TEXT`,
+
+    // ─── BGV case numbers must be unique (BUG-BGV-007) ───
+    // nextCaseNumber used to be COUNT(*)+1, so deleting a case REUSED a
+    // number (QA produced two BGV-2026-0008 rows). The numbering is now
+    // MAX(suffix)+1 (src/lib/bgv.ts); this block heals any historical
+    // duplicates in place (earliest row keeps the number, later ones are
+    // renumbered past MAX) and then guards the column with a unique index.
+    // Wrapped in DO $$ so a leftover duplicate can never fail the build.
+    `DO $$
+     DECLARE
+       dup_id TEXT;
+       next_n INT;
+     BEGIN
+       LOOP
+         SELECT b.id INTO dup_id
+           FROM "BgvRequest" b
+           WHERE EXISTS (
+             SELECT 1 FROM "BgvRequest" x
+              WHERE x."caseNumber" = b."caseNumber"
+                AND (x."createdAt" < b."createdAt"
+                     OR (x."createdAt" = b."createdAt" AND x.id < b.id))
+           )
+           LIMIT 1;
+         EXIT WHEN dup_id IS NULL;
+         SELECT COALESCE(MAX(SUBSTRING("caseNumber" FROM 10)::int), 0) + 1 INTO next_n
+           FROM "BgvRequest"
+          WHERE "caseNumber" ~ '^BGV-[0-9]{4}-[0-9]+$';
+         UPDATE "BgvRequest"
+            SET "caseNumber" = 'BGV-' || EXTRACT(YEAR FROM NOW())::int || '-' || LPAD(next_n::text, 4, '0')
+          WHERE id = dup_id;
+       END LOOP;
+       EXECUTE 'CREATE UNIQUE INDEX IF NOT EXISTS "BgvRequest_caseNumber_key" ON "BgvRequest"("caseNumber")';
+     END $$`,
     `ALTER TABLE "BgvRequest" ADD COLUMN IF NOT EXISTS "reworkReason" TEXT`,
     `ALTER TABLE "BgvRequest" ADD COLUMN IF NOT EXISTS "reworkChecks" TEXT`,
     `ALTER TABLE "BgvRequest" ADD COLUMN IF NOT EXISTS "reworkDueDate" TIMESTAMP(3)`,

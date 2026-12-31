@@ -308,6 +308,37 @@ const EXTRA_STATEMENTS = [
      ON "BgvRequest" ("candidateEmail")
      WHERE "status" NOT IN ('approved_by_hr','rejected_by_hr','cancelled')`,
 
+  // ─── BGV case numbers must be unique (BUG-BGV-007) ───
+  // Renumber historical duplicates in place (earliest row keeps the number)
+  // and guard the column with a unique index. DO $$ so a leftover duplicate
+  // can never fail the sync. See src/lib/bgv.ts nextCaseNumber for the
+  // MAX(suffix)+1 numbering that prevents new duplicates.
+  `DO $$
+   DECLARE
+     dup_id TEXT;
+     next_n INT;
+   BEGIN
+     LOOP
+       SELECT b.id INTO dup_id
+         FROM "BgvRequest" b
+         WHERE EXISTS (
+           SELECT 1 FROM "BgvRequest" x
+            WHERE x."caseNumber" = b."caseNumber"
+              AND (x."createdAt" < b."createdAt"
+                   OR (x."createdAt" = b."createdAt" AND x.id < b.id))
+         )
+         LIMIT 1;
+       EXIT WHEN dup_id IS NULL;
+       SELECT COALESCE(MAX(SUBSTRING("caseNumber" FROM 10)::int), 0) + 1 INTO next_n
+         FROM "BgvRequest"
+        WHERE "caseNumber" ~ '^BGV-[0-9]{4}-[0-9]+$';
+       UPDATE "BgvRequest"
+          SET "caseNumber" = 'BGV-' || EXTRACT(YEAR FROM NOW())::int || '-' || LPAD(next_n::text, 4, '0')
+        WHERE id = dup_id;
+     END LOOP;
+     EXECUTE 'CREATE UNIQUE INDEX IF NOT EXISTS "BgvRequest_caseNumber_key" ON "BgvRequest"("caseNumber")';
+   END $$`,
+
   // ─── BRD 6.2 Employee-creation approval workflow (tenant DBs) ───
   `CREATE TABLE IF NOT EXISTS "EmployeeCreationRequest" (
     "id" TEXT NOT NULL,
