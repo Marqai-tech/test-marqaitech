@@ -31,6 +31,7 @@ import {
   proxyStatusFor,
   escalationRecipientLabel,
   availabilitySourceLabel,
+  hrFallbackRecipientLabel,
   levelActionsLabel,
   buildSavePayload,
   draftFromSaved,
@@ -338,6 +339,35 @@ test("BUG_043: the chosen availability source survives the save → reload round
   /* a saved row without availability keeps the default (fresh configs) */
   const fresh = draftFromSaved({ ...payload, availability: {} } as unknown as Record<string, unknown>);
   assert.equal(fresh.availability.source, "delegation_leave_calendar");
+});
+
+test("BUG_044: the changed HR fallback recipient (and the non-response toggle) survive the save → reload round-trip", () => {
+  /* QA: "Change HR Fallback Recipient → move away and return → the changed
+   * value does not stay." The route now persists the recipient alongside
+   * the source inside the rules JSON. */
+  const d = createDefaultApprovalDraft();
+  d.availability.source = "manual_mark_out";
+  d.availability.hrFallbackRecipient = "specific_hr";
+  d.availability.nonResponseMeansAbsent = true;
+
+  const payload = buildSavePayload(d);
+  assert.equal(payload.availability.hrFallbackRecipient, "specific_hr");
+
+  /* server-persisted availability (route whitelist keeps all fields) →
+   * the leave-and-return reload keeps the changed recipient */
+  const back = draftFromSaved({ ...payload, availability: { source: "manual_mark_out", hrFallbackRecipient: "specific_hr", nonResponseMeansAbsent: true } } as unknown as Record<string, unknown>);
+  assert.equal(back.availability.hrFallbackRecipient, "specific_hr");
+  assert.notEqual(back.availability.hrFallbackRecipient, "hr_responsibility");
+  assert.equal(back.availability.nonResponseMeansAbsent, true);
+
+  /* the Finish summary labels every recipient like the Step-2 dropdown */
+  assert.equal(hrFallbackRecipientLabel("specific_hr"), "Specific HR user");
+  assert.equal(hrFallbackRecipientLabel("hr_responsibility"), "HR responsibility for employee's company");
+  assert.equal(hrFallbackRecipientLabel("none"), "No fallback");
+
+  /* a saved row without a recipient still falls back to the default */
+  const fresh = draftFromSaved({ ...payload, availability: { source: "delegation_leave_calendar" } } as unknown as Record<string, unknown>);
+  assert.equal(fresh.availability.hrFallbackRecipient, "hr_responsibility");
 });
 
 test("step validation: at least one request type required", () => {

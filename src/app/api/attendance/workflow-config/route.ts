@@ -11,20 +11,30 @@ import {
   REQUEST_TYPES, DEFAULT_WORKFLOW_CONFIGS, processSlaOverdue,
   type AttendanceRequestType,
 } from '@/lib/attendance-workflow';
-import { AW_AVAILABILITY_SOURCES } from '@/lib/attendance-approval-wizard/model';
+import { AW_AVAILABILITY_SOURCES, AW_HR_FALLBACK_RECIPIENTS } from '@/lib/attendance-approval-wizard/model';
 
 export { OPTIONS };
 
-/* ─── BUG_043: the wizard's availability rides inside the rules JSON (the
- * engine reads only its own keys, so the extra field is inert). Only a
- * whitelisted source is persisted; a PUT that does not carry availability
- * (level-delete / older callers) preserves the previously saved value. ─── */
+/* ─── BUG_043/BUG_044: the wizard's availability rides inside the rules JSON
+ * (the engine reads only its own keys, so the extra field is inert). Only
+ * whitelisted values are persisted — the source (BUG_043), the HR fallback
+ * recipient and the non-response toggle (BUG_044). A PUT that does not carry
+ * availability (level-delete / older callers) preserves the previously
+ * saved value. ─── */
 const AVAILABILITY_SOURCES = new Set<string>(AW_AVAILABILITY_SOURCES);
+const HR_FALLBACK_RECIPIENTS = new Set<string>(AW_HR_FALLBACK_RECIPIENTS);
 
-function sanitizeAvailability(a: unknown): { source: string } | null {
+function sanitizeAvailability(a: unknown): { source: string; hrFallbackRecipient?: string; nonResponseMeansAbsent?: boolean } | null {
   if (!a || typeof a !== 'object' || Array.isArray(a)) return null;
-  const source = String((a as Record<string, unknown>).source ?? '');
-  return AVAILABILITY_SOURCES.has(source) ? { source } : null;
+  const o = a as Record<string, unknown>;
+  const source = String(o.source ?? '');
+  if (!AVAILABILITY_SOURCES.has(source)) return null;
+  const recipient = String(o.hrFallbackRecipient ?? '');
+  return {
+    source,
+    ...(HR_FALLBACK_RECIPIENTS.has(recipient) ? { hrFallbackRecipient: recipient } : {}),
+    ...(typeof o.nonResponseMeansAbsent === 'boolean' ? { nonResponseMeansAbsent: o.nonResponseMeansAbsent } : {}),
+  };
 }
 
 /* ─── Approval-workflow groups (route-local — engine untouched) ───

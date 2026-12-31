@@ -171,6 +171,18 @@ export function availabilitySourceLabel(v: string): string {
   return v;
 }
 
+/** BUG_044: valid HR fallback recipients — the whitelist shared by the
+ * Step-2 dropdown, the workflow-config PUT sanitizer and the tests. */
+export const AW_HR_FALLBACK_RECIPIENTS = ["hr_responsibility", "specific_hr", "none"] as const;
+
+/** BUG_044: display label for a fallback recipient — identical to the
+ * Step-2 dropdown wording, used by the Finish summary. */
+export function hrFallbackRecipientLabel(v: string): string {
+  if (v === "specific_hr") return "Specific HR user";
+  if (v === "none") return "No fallback";
+  return "HR responsibility for employee's company";
+}
+
 /* ─── SLA draft (screen 7) ─── */
 
 export type EscalationRecipient = "next_level" | "hr_fallback" | "original";

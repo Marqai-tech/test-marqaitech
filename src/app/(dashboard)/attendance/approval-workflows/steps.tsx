@@ -28,6 +28,7 @@ import {
   levelActionsLabel,
   escalationRecipientLabel,
   availabilitySourceLabel,
+  hrFallbackRecipientLabel,
   nextLevelNumber,
   simulateRouting,
   validateLevel,
@@ -901,6 +902,9 @@ export function StepFinish(p: AwStepProps) {
         <SummaryRow label="Levels" value={String(draft.levels.length)} />
         <SummaryRow label="Request types" value={draft.requestTypes.join(', ')} />
         <SummaryRow label="Availability source" value={availabilitySourceLabel(draft.availability.source)} />
+        {/* BUG_044: the kept HR fallback recipient is visible in the summary
+         * QA reads after changing it on Step 2. */}
+        <SummaryRow label="HR fallback recipient" value={hrFallbackRecipientLabel(draft.availability.hrFallbackRecipient)} />
         <SummaryRow label="SLA per level" value={`${draft.sla.slaHours} hours`} />
         <SummaryRow label="Escalation" value={`${escalationRecipientLabel(draft.sla.escalationRecipient)}${draft.sla.autoEscalate ? ' (auto)' : ''}`} />
         <SummaryRow label="Proxies" value={String(draft.proxies.length)} />
