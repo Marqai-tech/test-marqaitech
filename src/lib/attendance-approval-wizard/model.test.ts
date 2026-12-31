@@ -23,6 +23,9 @@ import {
   validateAll,
   nextLevelNumber,
   normalizeSlaHoursInput,
+  AW_SLA_ESCALATION_RECIPIENTS,
+  AW_SLA_ESCALATION_TRIGGERS,
+  AW_SLA_NOTIFICATIONS,
   appendLevel,
   renumberLevelTitles,
   validateLevel,
@@ -929,6 +932,37 @@ test("BUG_056: every invalid SLA value shows the message — 169, -5, 2.5, abc, 
     d.sla.slaHours = value;
     assert.equal(validateStep("sla", d).ok, true, `${value} must stay accepted`);
   }
+});
+
+/* ─────────────── BUG_057: SLA settings persistence ─────────────── */
+
+test("BUG_057: the chosen SLA / escalation settings survive the save round-trip", () => {
+  const d = createDefaultApprovalDraft();
+  /* the QA's scenario: Auto-escalate switched OFF (+ related settings) */
+  d.sla.autoEscalate = false;
+  d.sla.escalationRecipient = "hr_fallback";
+  d.sla.escalationTrigger = "manual";
+  d.sla.notifications = "email";
+  /* the save path: buildSavePayload → rules.sla JSON → draftFromSaved */
+  const payload = buildSavePayload(d);
+  const back = draftFromSaved({
+    group: d.group,
+    levels: [],
+    requestTypes: d.requestTypes,
+    availability: {},
+    sla: payload.sla,
+  });
+  assert.equal(back.sla.autoEscalate, false, "a switched-off Auto-escalate must not snap back on reload");
+  assert.equal(back.sla.escalationRecipient, "hr_fallback");
+  assert.equal(back.sla.escalationTrigger, "manual");
+  assert.equal(back.sla.notifications, "email");
+  /* the per-level engine field mirrors the toggle */
+  assert.equal(payload.levels[0]!.onSla, "none");
+  assert.equal(buildSavePayload(createDefaultApprovalDraft()).levels[0]!.onSla, "auto_escalate");
+  /* the whitelists the route shares cover every option the Step-3 dropdowns offer */
+  assert.deepEqual([...AW_SLA_ESCALATION_RECIPIENTS], ["next_level", "hr_fallback", "original"]);
+  assert.deepEqual([...AW_SLA_ESCALATION_TRIGGERS], ["sla_expiry", "manual", "none"]);
+  assert.deepEqual([...AW_SLA_NOTIFICATIONS], ["in_app_email", "in_app", "email", "none"]);
 });
 
 /* ─────────────────── BUG_052: proxy edit form rules ─────────────────── */

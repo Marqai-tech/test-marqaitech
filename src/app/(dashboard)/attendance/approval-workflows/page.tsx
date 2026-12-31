@@ -183,7 +183,10 @@ function ApprovalWorkflowsContent() {
           levels: cfg.levels,
           requestTypes: awGroupByKey(groupKey).members,
           availability: cfgRules.availability ?? {},
-          sla: {},
+          /* BUG_057: the saved SLA / escalation settings (rules JSON) reload
+           * with the draft — a switched Auto-escalate survives the
+           * leave-and-return instead of snapping back to the default. */
+          sla: cfgRules.sla ?? {},
         };
         const d = draftFromSaved(saved as unknown as Record<string, unknown>);
         // slaHours from the first level of the saved config
@@ -345,6 +348,9 @@ function ApprovalWorkflowsContent() {
           /* BUG_043: the wizard's availability persists with every chain
            * PUT so the chosen source survives leave-and-return. */
           availability: payload.availability,
+          /* BUG_057: the SLA / escalation settings persist with every PUT
+           * too (auto-escalate, recipient, trigger, notifications). */
+          sla: payload.sla,
         },
       }),
     });
@@ -368,6 +374,8 @@ function ApprovalWorkflowsContent() {
                 overCapAction: 'review',
                 /* BUG_043: UNIFIED fan-out keeps the same availability. */
                 availability: payload.availability,
+                /* BUG_057: UNIFIED fan-out keeps the same SLA settings. */
+                sla: payload.sla,
               },
             }),
           });
@@ -508,6 +516,10 @@ function ApprovalWorkflowsContent() {
             /* BUG_043: the availability source chosen on Step 2 must
              * survive Save and the leave-and-return reload. */
             availability: payload.availability,
+            /* BUG_057: the SLA / escalation settings chosen on Step 3
+             * (auto-escalate, recipient, trigger, notifications) must
+             * survive Save and the leave-and-return reload too. */
+            sla: payload.sla,
           },
         }),
       });
@@ -546,6 +558,8 @@ function ApprovalWorkflowsContent() {
                   overCapAction: 'review',
                   /* BUG_043: UNIFIED fan-out keeps the same availability. */
                   availability: payload.availability,
+                  /* BUG_057: UNIFIED fan-out keeps the same SLA settings. */
+                  sla: payload.sla,
                 },
               }),
             });

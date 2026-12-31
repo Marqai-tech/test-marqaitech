@@ -11,7 +11,13 @@ import {
   REQUEST_TYPES, DEFAULT_WORKFLOW_CONFIGS, processSlaOverdue,
   type AttendanceRequestType,
 } from '@/lib/attendance-workflow';
-import { AW_AVAILABILITY_SOURCES, AW_HR_FALLBACK_RECIPIENTS } from '@/lib/attendance-approval-wizard/model';
+import {
+  AW_AVAILABILITY_SOURCES,
+  AW_HR_FALLBACK_RECIPIENTS,
+  AW_SLA_ESCALATION_RECIPIENTS,
+  AW_SLA_ESCALATION_TRIGGERS,
+  AW_SLA_NOTIFICATIONS,
+} from '@/lib/attendance-approval-wizard/model';
 
 export { OPTIONS };
 
@@ -35,6 +41,29 @@ function sanitizeAvailability(a: unknown): { source: string; hrFallbackRecipient
     ...(HR_FALLBACK_RECIPIENTS.has(recipient) ? { hrFallbackRecipient: recipient } : {}),
     ...(typeof o.nonResponseMeansAbsent === 'boolean' ? { nonResponseMeansAbsent: o.nonResponseMeansAbsent } : {}),
   };
+}
+
+/* ─── BUG_057: the wizard's SLA / escalation settings also ride inside the
+ * rules JSON (the same inert-extra-field trick as availability). Only
+ * whitelisted values are persisted — the escalation recipient / trigger /
+ * notification channel and the auto-escalate toggle — and a PUT that omits
+ * them keeps the previously saved values. ─── */
+const SLA_ESCALATION_RECIPIENTS = new Set<string>(AW_SLA_ESCALATION_RECIPIENTS);
+const SLA_ESCALATION_TRIGGERS = new Set<string>(AW_SLA_ESCALATION_TRIGGERS);
+const SLA_NOTIFICATIONS = new Set<string>(AW_SLA_NOTIFICATIONS);
+
+function sanitizeSlaSettings(s: unknown): { escalationRecipient?: string; escalationTrigger?: string; notifications?: string; autoEscalate?: boolean } | null {
+  if (!s || typeof s !== 'object' || Array.isArray(s)) return null;
+  const o = s as Record<string, unknown>;
+  const recipient = String(o.escalationRecipient ?? '');
+  const trigger = String(o.escalationTrigger ?? '');
+  const notifications = String(o.notifications ?? '');
+  const clean: { escalationRecipient?: string; escalationTrigger?: string; notifications?: string; autoEscalate?: boolean } = {};
+  if (SLA_ESCALATION_RECIPIENTS.has(recipient)) clean.escalationRecipient = recipient;
+  if (SLA_ESCALATION_TRIGGERS.has(trigger)) clean.escalationTrigger = trigger;
+  if (SLA_NOTIFICATIONS.has(notifications)) clean.notifications = notifications;
+  if (typeof o.autoEscalate === 'boolean') clean.autoEscalate = o.autoEscalate;
+  return Object.keys(clean).length > 0 ? clean : null;
 }
 
 /* ─── Approval-workflow groups (route-local — engine untouched) ───
@@ -195,9 +224,12 @@ export async function PUT(request: Request) {
 
     /* BUG_043: persist the wizard's availability source inside the rules
      * JSON. The engine reads only its own keys, so the extra field is
-     * inert to it. */
+     * inert to it.
+     * BUG_057: the SLA / escalation settings persist the same way. */
     const availFromBody = sanitizeAvailability((rules as Record<string, unknown>).availability);
     if (availFromBody) cleanRules.availability = availFromBody;
+    const slaFromBody = sanitizeSlaSettings((rules as Record<string, unknown>).sla);
+    if (slaFromBody) cleanRules.sla = slaFromBody;
 
     const name = (body.name as string) || `Attendance Workflow — ${requestType}`;
     const data = {
@@ -234,12 +266,21 @@ export async function PUT(request: Request) {
     if (existing) {
       /* BUG_043: a PUT that does not carry availability (the wizard's
        * level-delete path, older callers) keeps the previously saved
-       * source instead of silently resetting it. */
-      if (!availFromBody) {
+       * source instead of silently resetting it.
+       * BUG_057: the same preservation applies to the SLA settings. */
+      if (!availFromBody || !slaFromBody) {
         try {
           const prevRules = JSON.parse((existing as any).rules || '{}');
-          const prevAvail = sanitizeAvailability((prevRules as Record<string, unknown>)?.availability);
-          if (prevAvail) data.rules = JSON.stringify({ ...cleanRules, availability: prevAvail });
+          let preserved = { ...cleanRules };
+          if (!availFromBody) {
+            const prevAvail = sanitizeAvailability((prevRules as Record<string, unknown>)?.availability);
+            if (prevAvail) preserved = { ...preserved, availability: prevAvail };
+          }
+          if (!slaFromBody) {
+            const prevSla = sanitizeSlaSettings((prevRules as Record<string, unknown>)?.sla);
+            if (prevSla) preserved = { ...preserved, sla: prevSla };
+          }
+          data.rules = JSON.stringify(preserved);
         } catch { /* nothing to preserve */ }
       }
       saved = await (db as any).attendanceWorkflowConfig.update({ where: { id: existing.id }, data });

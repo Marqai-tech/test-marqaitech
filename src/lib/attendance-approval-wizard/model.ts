@@ -185,17 +185,24 @@ export function hrFallbackRecipientLabel(v: string): string {
 
 /* ─── SLA draft (screen 7) ─── */
 
-export type EscalationRecipient = "next_level" | "hr_fallback" | "original";
+/** BUG_057: the SLA setting whitelists shared by the Step-3 dropdowns, the
+ * workflow-config PUT sanitizer and the tests — the chosen escalation
+ * behaviour persists (rules.sla) instead of resetting on reload. */
+export const AW_SLA_ESCALATION_RECIPIENTS = ["next_level", "hr_fallback", "original"] as const;
+export const AW_SLA_ESCALATION_TRIGGERS = ["sla_expiry", "manual", "none"] as const;
+export const AW_SLA_NOTIFICATIONS = ["in_app_email", "in_app", "email", "none"] as const;
+
+export type EscalationRecipient = (typeof AW_SLA_ESCALATION_RECIPIENTS)[number];
 
 export interface SlaDraft {
   /** per-level SLA in hours (screen 7: 24) */
   slaHours: number;
   /** trigger — the sweep already exists in the workflow builder */
-  escalationTrigger: "sla_expiry" | "manual" | "none";
+  escalationTrigger: (typeof AW_SLA_ESCALATION_TRIGGERS)[number];
   /** who receives the escalation */
   escalationRecipient: EscalationRecipient;
   /** notification channel (client spec) */
-  notifications: "in_app_email" | "in_app" | "email" | "none";
+  notifications: (typeof AW_SLA_NOTIFICATIONS)[number];
   /** auto-escalate on SLA breach (documented requirement) */
   autoEscalate: boolean;
 }
