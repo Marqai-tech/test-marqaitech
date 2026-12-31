@@ -234,6 +234,20 @@ test("validateAll aggregates every step error", () => {
   assert.ok(Object.keys(v.errors).some((k) => k.startsWith("hierarchy.")));
 });
 
+test("BUG_032: an invalid step always exposes its errors — Next's disable is explained, valid data re-enables it", () => {
+  const d = createDefaultApprovalDraft();
+  // a level saved with the approver left as "Select Approver" (BUG_034 path)
+  d.levels[0]!.approverRole = "";
+  const v = validateStep("hierarchy", d);
+  assert.equal(v.ok, false);
+  // page gate (page.tsx): errorsShown = showErrors || !stepValid ? errors : {}
+  const errorsShown = !v.ok ? v.errors : {};
+  assert.ok(errorsShown["levels.0.approverRole"], "the blocking error must be visible while Next is disabled");
+  // validation re-runs on every draft change (stepErrors memo) — valid data clears the block
+  d.levels[0]!.approverRole = "reporting_manager";
+  assert.equal(validateStep("hierarchy", d).ok, true);
+});
+
 /* ─────────────────────── Proxy status ─────────────────────── */
 
 test("proxyStatusFor computes scheduled/active/expired from dates (screen 5 table)", () => {

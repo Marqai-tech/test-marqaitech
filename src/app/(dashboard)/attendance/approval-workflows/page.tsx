@@ -421,7 +421,13 @@ function ApprovalWorkflowsContent() {
     );
   }
 
-  const errorsShown = showErrors ? stepErrors.errors : {};
+  /* BUG_032: Next is disabled while the step is invalid and goNext() (the
+   * only place that used to raise showErrors) can never run on a disabled
+   * button — so a level saved with a missing approver / action / title
+   * greyed Next out forever with no visible reason. Reveal the current
+   * step's errors live whenever the step is invalid; validation re-runs on
+   * every draft change (stepErrors memo), so valid data re-enables Next. */
+  const errorsShown = showErrors || !stepValid ? stepErrors.errors : {};
   const stepProps = {
     draft, set, errors: errorsShown, scope,
     onAddProxy: addProxy, onDeleteProxy: deleteProxy, proxySaving,
