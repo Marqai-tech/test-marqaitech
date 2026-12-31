@@ -230,6 +230,8 @@ export function StepHierarchy(p: AwStepProps) {
         <EditLevelModal
           level={pendingAdd}
           index={draft.levels.length}
+          /* BUG_041: the new level must not reuse another level's approver. */
+          siblings={draft.levels}
           scope={scope}
           errors={errors}
           onChange={(patch) => {
@@ -243,6 +245,9 @@ export function StepHierarchy(p: AwStepProps) {
         <EditLevelModal
           level={draft.levels[editing]}
           index={editing}
+          /* BUG_041: the edited level is checked against the other
+           * levels, not against itself. */
+          siblings={draft.levels.filter((_, idx) => idx !== editing)}
           scope={scope}
           errors={errors}
           onChange={(patch) => set(`levels.${editing}`, { ...draft.levels[editing]!, ...patch })}
@@ -257,6 +262,7 @@ export function StepHierarchy(p: AwStepProps) {
 function EditLevelModal({
   level,
   index,
+  siblings,
   scope,
   errors,
   onChange,
@@ -264,6 +270,9 @@ function EditLevelModal({
 }: {
   level: ApprovalLevelDraft;
   index: number;
+  /* BUG_041: the other levels — the save guard refuses an approver that
+   * another level already uses. */
+  siblings: ApprovalLevelDraft[];
   scope: AwScopeOptions;
   errors: Record<string, string>;
   onChange: (patch: Partial<ApprovalLevelDraft>) => void;
@@ -278,9 +287,10 @@ function EditLevelModal({
   const commit = (patch: Partial<ApprovalLevelDraft>) => setEdited((e) => ({ ...e, ...patch }));
   /* BUG_034: per-level validation runs on the Save attempt and stays live
    * afterwards, so the user sees exactly what blocks the save (and sees
-   * it clear as the field is fixed). */
+   * it clear as the field is fixed). BUG_041: the other levels join the
+   * check so a duplicate approver cannot be saved either. */
   const [saveAttempted, setSaveAttempted] = useState(false);
-  const levelErrors = saveAttempted ? validateLevel(edited) : {};
+  const levelErrors = saveAttempted ? validateLevel(edited, siblings) : {};
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={onClose}>
       <div
@@ -403,7 +413,9 @@ function EditLevelModal({
           <button
             type="button"
             onClick={() => {
-              const errs = validateLevel(edited);
+              /* BUG_041: siblings join the check — the same approver must
+               * not review two levels. */
+              const errs = validateLevel(edited, siblings);
               if (Object.keys(errs).length > 0) {
                 setSaveAttempted(true);
                 return;

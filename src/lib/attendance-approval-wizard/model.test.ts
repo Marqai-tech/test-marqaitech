@@ -220,7 +220,10 @@ test("BUG_034: a level without an approver cannot be saved — 'Approver is requ
 test("BUG_037: a level with every action unticked cannot be saved — at least one action required", () => {
   const d = createDefaultApprovalDraft();
   d.levels[0]!.approverRole = "reporting_manager";
-  const noActions: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2", actions: [] };
+  /* BUG_041: the appended level uses a DIFFERENT approver — two levels
+   * with the same approver are now blocked, and this test's subject is
+   * the actions rule, not duplicate approvers. */
+  const noActions: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2", approverRole: "hr_admin", actions: [] };
   // the popup's Save guard rejects it
   assert.equal(validateLevel(noActions).actions, "Select at least one available action");
   // one ticked action is enough (any of the three)
@@ -235,7 +238,9 @@ test("BUG_037: a level with every action unticked cannot be saved — at least o
 test("BUG_038: level title is required and capped — blank and over-length titles are blocked", () => {
   const d = createDefaultApprovalDraft();
   d.levels[0]!.approverRole = "reporting_manager";
-  const base: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2" };
+  /* BUG_041: the appended level uses a DIFFERENT approver — this test's
+   * subject is the title rule, not duplicate approvers. */
+  const base: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2", approverRole: "hr_admin" };
 
   // popup guard: blank / whitespace-only blocked
   assert.equal(validateLevel({ ...base, title: "" }).title, "Level title is required");
@@ -251,6 +256,39 @@ test("BUG_038: level title is required and capped — blank and over-length titl
   assert.ok(validateStep("hierarchy", over).errors["levels.1.title"]);
   const ok = appendLevel(d, { ...base, title: "Reasonable title" });
   assert.equal(validateStep("hierarchy", ok).ok, true);
+});
+
+test("BUG_041: the same approver on two levels is blocked with a message", () => {
+  const d = createDefaultApprovalDraft();
+  d.levels[0]!.approverRole = "reporting_manager";
+  const second: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2" };
+
+  // QA: "Add two levels, choose the same approver" — both level cards show
+  // the message and the step (and the popup's Save level) refuse it.
+  const dup = appendLevel(d, second);
+  const v = validateStep("hierarchy", dup);
+  assert.equal(v.ok, false);
+  assert.ok(v.errors["levels.0.approverRole"]!.includes("Duplicate approver"));
+  assert.ok(v.errors["levels.1.approverRole"]!.includes("Duplicate approver"));
+
+  // popup Save guard: the second level is checked against the first
+  assert.ok(validateLevel(second, d.levels).approverRole!.includes("Duplicate approver"));
+
+  // same role but DIFFERENT specific persons is legitimate (no error)
+  assert.equal(validateLevel({ ...second, approverPerson: "emp-b" }, [{ ...d.levels[0]!, approverPerson: "emp-a" }]).approverRole, undefined);
+
+  // different roles on the two levels stay valid
+  assert.equal(validateLevel({ ...second, approverRole: "hr_admin" }, d.levels).approverRole, undefined);
+  assert.equal(validateStep("hierarchy", appendLevel(d, { ...second, approverRole: "hr_admin" })).ok, true);
+
+  // same specific person on both levels is a duplicate too (even with
+  // different roles — the same human would review twice)
+  const withPerson: ApprovalLevelDraft = { ...d.levels[0]!, approverPerson: "emp-a" };
+  const personDup = appendLevel(
+    { ...d, levels: [withPerson] },
+    { ...second, approverRole: "hr_admin", approverPerson: "emp-a" },
+  );
+  assert.ok(validateStep("hierarchy", personDup).errors["levels.1.approverRole"]!.includes("Duplicate approver"));
 });
 
 test("step validation: at least one request type required", () => {

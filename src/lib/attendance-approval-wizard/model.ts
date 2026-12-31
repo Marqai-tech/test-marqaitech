@@ -344,15 +344,57 @@ export interface LevelFieldErrors {
   actions?: string;
 }
 
+/* ─── duplicate approver across levels (BUG_041) ─── */
+
+/** Identity of a level's approver: role + specific person + scope. Two
+ * levels carrying the same identity resolve to the same human — the
+ * request would be reviewed twice by the same person with no added
+ * control, which QA must be warned about / blocked from. A configured
+ * specific person overrides the role resolution, so it defines the
+ * identity on its own (same person, any role label). */
+function approverIdentity(l: ApprovalLevelDraft): string {
+  const person = l.approverPerson.trim();
+  if (person) return `person:${person}`;
+  return ["role:" + l.approverRole.trim(), l.organizationId.trim(), l.departmentScope, l.gradeScope].join('|');
+}
+
+/** BUG_041: indices of levels whose approver is also used on another
+ * level — every occurrence is reported so each level card (and the
+ * matching edit popup) shows the message. Unconfigured levels (empty
+ * approver) do not participate; the "Approver is required" error owns
+ * those. */
+export function duplicateApproverLevels(levels: ApprovalLevelDraft[]): Set<number> {
+  const firstSeen = new Map<string, number>();
+  const dup = new Set<number>();
+  levels.forEach((l, i) => {
+    if (!l.approverRole.trim()) return;
+    const id = approverIdentity(l);
+    const first = firstSeen.get(id);
+    if (first === undefined) firstSeen.set(id, i);
+    else {
+      dup.add(first);
+      dup.add(i);
+    }
+  });
+  return dup;
+}
+
+/** BUG_041: message shown under the Approver picker when the level would
+ * duplicate another level's approver. */
+export const DUPLICATE_APPROVER_MESSAGE = "Duplicate approver — the same approver must not review two levels";
+
 /** BUG_034: field errors for one level, checked by the edit popup's
  * "Save level" button — a level must not enter the wizard draft with an
  * empty Approver ("Select Approver"). Empty object = level is saveable.
  * BUG_037: an all-unticked actions list is equally unsaveable — at least
  * one of Approve / Reject / Recommend must remain.
- * BUG_038: the title is required and capped at LEVEL_TITLE_MAX. */
-export function validateLevel(l: ApprovalLevelDraft): LevelFieldErrors {
+ * BUG_038: the title is required and capped at LEVEL_TITLE_MAX.
+ * BUG_041: `siblings` are the OTHER levels of the draft — the save also
+ * refuses an approver that another level already uses. */
+export function validateLevel(l: ApprovalLevelDraft, siblings: ApprovalLevelDraft[] = []): LevelFieldErrors {
   const errors: LevelFieldErrors = {};
   if (!l.approverRole.trim()) errors.approverRole = "Approver is required";
+  else if (duplicateApproverLevels([...siblings, l]).has(siblings.length)) errors.approverRole = DUPLICATE_APPROVER_MESSAGE;
   if (!l.actions.length) errors.actions = "Select at least one available action";
   if (!l.title.trim()) errors.title = "Level title is required";
   else if (l.title.trim().length > LEVEL_TITLE_MAX) errors.title = `Level title must be at most ${LEVEL_TITLE_MAX} characters`;
@@ -371,11 +413,15 @@ export function validateStep(stepKey: string, d: ApprovalWorkflowDraft): { ok: b
 
   if (stepKey === "hierarchy") {
     if (!d.levels.length) fail("levels", "At least one approval level is required");
+    /* BUG_041: the same approver must not review two levels — every level
+     * whose approver identity also appears on another level is flagged. */
+    const dupApproverIdx = duplicateApproverLevels(d.levels);
     d.levels.forEach((l, i) => {
       if (!l.title.trim()) fail(`levels.${i}.title`, "Level title is required");
       /* BUG_038: same cap as the popup's Save guard */
       else if (l.title.trim().length > LEVEL_TITLE_MAX) fail(`levels.${i}.title`, `Level title must be at most ${LEVEL_TITLE_MAX} characters`);
       if (!l.approverRole.trim()) fail(`levels.${i}.approverRole`, "Approver role / name is required");
+      else if (dupApproverIdx.has(i)) fail(`levels.${i}.approverRole`, DUPLICATE_APPROVER_MESSAGE);
       if (!l.actions.length) fail(`levels.${i}.actions`, "Select at least one available action");
     });
     if (!d.requestTypes.length) fail("requestTypes", "At least one request type is required");
