@@ -36,6 +36,7 @@ import {
   buildSavePayload,
   draftFromSaved,
   simulateRouting,
+  validateProxyForm,
   type ApprovalLevelDraft,
   type ProxyDraft,
 } from "./model.ts";
@@ -453,6 +454,31 @@ test("BUG_045: Next on Step 2 is enabled only when the availability data is vali
   const expired = createDefaultApprovalDraft();
   expired.proxies = [proxy({ startDate: iso(-30), endDate: iso(-10) })];
   assert.equal(validateStep("availability", expired).ok, true);
+});
+
+test("BUG_047: a complete valid Add Proxy form always enables the button; every failing rule explains itself", () => {
+  const iso = (offsetDays: number): string => {
+    const dt = new Date();
+    dt.setUTCDate(dt.getUTCDate() + offsetDays);
+    return dt.toISOString().slice(0, 10);
+  };
+
+  /* the QA's scenario (Rohit Sharma → Priya Nair, future window) — the
+   * form is valid, so Add proxy can never stay grey */
+  const qa = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) });
+  assert.deepEqual(Object.keys(qa), []);
+
+  /* same-day window is valid too (today defaults) */
+  const sameDay = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(0), endDate: iso(0) });
+  assert.deepEqual(Object.keys(sameDay), []);
+
+  /* every failing rule returns a per-field message */
+  assert.equal(validateProxyForm({ approverPerson: "", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) }).approver, "Approver is required");
+  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "", startDate: iso(1), endDate: iso(5) }).proxy, "Proxy is required");
+  assert.equal(validateProxyForm({ approverPerson: "emp-bharath", proxyPerson: "emp-bharath", startDate: iso(1), endDate: iso(5) }).proxy, "Approver and proxy must be different");
+  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "", endDate: "" }).startDate, "Start date is required");
+  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "", endDate: "" }).endDate, "End date is required");
+  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(5), endDate: iso(1) }).endDate, "End date must be after start date");
 });
 
 test("validateAll aggregates every step error", () => {

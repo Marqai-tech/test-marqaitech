@@ -426,6 +426,43 @@ export function validateLevel(l: ApprovalLevelDraft, siblings: ApprovalLevelDraf
   return errors;
 }
 
+/* ─── Add Proxy form validation (screen 6 modal — BUG_047) ─── */
+
+export interface ProxyFormValues {
+  approverPerson: string;
+  proxyPerson: string;
+  startDate: string;
+  endDate: string;
+}
+
+export interface ProxyFormErrors {
+  approver?: string;
+  proxy?: string;
+  startDate?: string;
+  endDate?: string;
+}
+
+/** BUG_047: per-field validation for the Add Proxy modal (screen 6). A
+ * complete valid form ALWAYS enables the Add proxy button (the QA's
+ * scenario: valid approver, proxy and dates must never leave it grey);
+ * every failing rule explains itself instead of silently greying the
+ * button. */
+export function validateProxyForm(v: ProxyFormValues): ProxyFormErrors {
+  const errors: ProxyFormErrors = {};
+  if (!v.approverPerson.trim()) errors.approver = "Approver is required";
+  if (!v.proxyPerson.trim()) errors.proxy = "Proxy is required";
+  if (v.approverPerson && v.proxyPerson && v.approverPerson === v.proxyPerson) {
+    errors.proxy = "Approver and proxy must be different";
+  }
+  if (!v.startDate || !v.endDate) {
+    if (!v.startDate) errors.startDate = "Start date is required";
+    if (!v.endDate) errors.endDate = "End date is required";
+  } else if (v.endDate < v.startDate) {
+    errors.endDate = "End date must be after start date";
+  }
+  return errors;
+}
+
 /* ─── proxy row soundness (BUG_045 — step 2 validation) ─── */
 
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;

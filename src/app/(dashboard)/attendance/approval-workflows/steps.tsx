@@ -32,6 +32,7 @@ import {
   nextLevelNumber,
   simulateRouting,
   validateLevel,
+  validateProxyForm,
   type AwScenario,
   type AwStep,
   type ApprovalLevelDraft,
@@ -651,7 +652,14 @@ function AddProxyModal({
   const [endDate, setEndDate] = useState(today);
   const [scopeSel, setScopeSel] = useState('all');
 
-  const valid = approver && proxy && approver !== proxy && startDate && endDate && endDate >= startDate;
+  /* BUG_047: the form explains itself — every failing rule shows its
+   * message under its field, and a complete valid form always enables
+   * the Add proxy button (it can never stay grey for good data). */
+  const formErrors = validateProxyForm({ approverPerson: approver, proxyPerson: proxy, startDate, endDate });
+  const canAdd = Object.keys(formErrors).length === 0;
+  /* the pickers can only offer real entries when the directory loaded —
+   * otherwise tell the user instead of greying the button silently. */
+  const hasPersons = scope.persons.some((p) => p.value !== '');
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={onClose}>
@@ -659,21 +667,27 @@ function AddProxyModal({
         <h3 className="text-lg font-semibold text-slate-900">Add proxy</h3>
         <p className="text-sm text-slate-500 mt-0.5">Select the approver and proxy details for attendance regularisation.</p>
 
+        {!hasPersons ? (
+          <p className="mt-4 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+            No employee entries loaded — the person pickers are empty. Add employees first, then configure their proxies.
+          </p>
+        ) : null}
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
-          <Field label="Approver *" required>
+          <Field label="Approver *" required error={formErrors.approver}>
             {/* BUG_046: scope.persons already leads with the placeholder —
              * dedupe so 'Select person/role' appears exactly once. */}
-            <SelectInput value={approver} onChange={setApprover} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
+            <SelectInput value={approver} onChange={setApprover} error={!!formErrors.approver} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
           </Field>
-          <Field label="Proxy *" required>
+          <Field label="Proxy *" required error={formErrors.proxy}>
             {/* BUG_046: same dedupe on the Proxy picker. */}
-            <SelectInput value={proxy} onChange={setProxy} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
+            <SelectInput value={proxy} onChange={setProxy} error={!!formErrors.proxy} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
           </Field>
-          <Field label="Start date *" required>
-            <TextInput type="date" value={startDate} onChange={setStartDate} />
+          <Field label="Start date *" required error={formErrors.startDate}>
+            <TextInput type="date" value={startDate} onChange={setStartDate} error={!!formErrors.startDate} />
           </Field>
-          <Field label="End date *" required>
-            <TextInput type="date" value={endDate} onChange={setEndDate} />
+          <Field label="End date *" required error={formErrors.endDate}>
+            <TextInput type="date" value={endDate} onChange={setEndDate} error={!!formErrors.endDate} />
           </Field>
         </div>
 
@@ -699,7 +713,8 @@ function AddProxyModal({
           </button>
           <button
             type="button"
-            disabled={!valid || saving}
+            disabled={!canAdd || saving}
+            title={canAdd ? 'Add the proxy delegation' : 'Fill all mandatory fields to add the proxy'}
             onClick={() => onSubmit({ approverPerson: approver, proxyPerson: proxy, startDate, endDate, scope: scopeSel })}
             className="h-10 px-5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-40"
           >
