@@ -277,6 +277,89 @@ function ApprovalWorkflowsContent() {
     }
   };
 
+  /* ── BUG_040: deleting a level persists immediately (workflow-config PUT) ── */
+  const deleteLevel = async (nextDraft: ApprovalWorkflowDraft) => {
+    /* Skip the PUT when the remaining draft is invalid (e.g. another level
+     * still unconfigured) — the server would silently default those
+     * fields. The delete stays in the wizard draft; the visible errors
+     * (BUG_032) guide the user to Save Workflow once fixed. */
+    if (!validateAll(nextDraft).ok) {
+      toast.error('Level removed — fix the highlighted fields and save the workflow to persist');
+      return;
+    }
+    try {
+      const payload = buildSavePayload(nextDraft);
+      const res = await fetch('/api/attendance/workflow-config', {
+        method: 'PUT',
+        headers: getSessionAuthHeaders(),
+        body: JSON.stringify({
+          requestType: nextDraft.group === 'UNIFIED' ? 'WFH' : nextDraft.group,
+          companyId: undefined,
+          name: payload.name,
+          levels: payload.levels.map((l) => ({
+            level: l.level,
+            actorType: l.actorType,
+            label: l.label,
+            slaHours: l.slaHours,
+            onSla: l.onSla,
+            scope: l.scope,
+            actions: l.actions,
+            commentOnReject: l.commentOnReject,
+            mandatory: l.mandatory,
+          })),
+          rules: {
+            windowDays: 5,
+            monthlyCap: 3,
+            overCapAction: 'review',
+          },
+        }),
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        toast.error(j.error || 'Failed to persist the deleted level');
+        return;
+      }
+      // UNIFIED fan-out: keep the member chains in sync with the delete
+      if (nextDraft.group === 'UNIFIED') {
+        const members = awGroupByKey('UNIFIED').members.filter((m) => m !== 'WFH');
+        await Promise.all(members.map(async (m) => {
+          try {
+            await fetch('/api/attendance/workflow-config', {
+              method: 'PUT',
+              headers: getSessionAuthHeaders(),
+              body: JSON.stringify({
+                requestType: m,
+                companyId: undefined,
+                name: payload.name,
+                levels: payload.levels.map((l) => ({
+                  level: l.level,
+                  actorType: l.actorType,
+                  label: l.label,
+                  slaHours: l.slaHours,
+                  onSla: l.onSla,
+                  scope: l.scope,
+                  actions: l.actions,
+                  commentOnReject: l.commentOnReject,
+                  mandatory: l.mandatory,
+                })),
+                rules: {
+                  windowDays: 5,
+                  monthlyCap: 3,
+                  overCapAction: 'review',
+                },
+              }),
+            });
+          } catch { /* member fan-out best-effort */ }
+        }));
+      }
+      setBaseDraft(nextDraft);
+      await loadConfig(group);
+      toast.success('Level deleted');
+    } catch {
+      toast.error('Failed to persist the deleted level — network error');
+    }
+  };
+
   /* ── group switch (screen-1 cards): reload that group's saved config ── */
   const switchGroup = async (key: AwGroupKey) => {
     if (key === group) return;
@@ -429,6 +512,7 @@ function ApprovalWorkflowsContent() {
   const stepProps = {
     draft, set, errors: errorsShown, scope,
     onAddProxy: addProxy, onDeleteProxy: deleteProxy, proxySaving,
+    onDeleteLevel: deleteLevel,
   };
 
   return (

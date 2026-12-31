@@ -362,6 +362,25 @@ test("BUG_039: levels are numbered in order 1, 2, 3 — auto titles renumber aft
   assert.deepEqual(reloaded.levels.map((l) => l.title), ["Reporting Manager", "Level 2"]);
 });
 
+test("BUG_040: a deleted level stays deleted — the shortened chain persists and reloads", () => {
+  const d = createDefaultApprovalDraft();
+  d.levels = [
+    { ...d.levels[0]!, title: "Reporting Manager", approverRole: "reporting_manager" },
+    { ...d.levels[0]!, title: "HR Administrator", approverRole: "hr_admin" },
+  ];
+
+  // "Delete Level 2" → page: removeLevel + onDeleteLevel PUTs immediately
+  const after = { ...d, levels: renumberLevelTitles(d.levels.filter((_, i) => i !== 1)) };
+  assert.ok(validateAll(after).ok, "the remaining chain is saveable — the page PUTs it immediately");
+  const persisted = buildSavePayload(after);
+  assert.deepEqual(persisted.levels.map((l) => l.label), ["Reporting Manager"]);
+
+  // leave and return: the reload has one level — the deleted one is gone
+  const back = draftFromSaved(persisted as unknown as Record<string, unknown>);
+  assert.equal(back.levels.length, 1);
+  assert.equal(back.levels[0]!.title, "Reporting Manager");
+});
+
 /* ─────────────────────── Proxy status ─────────────────────── */
 
 test("proxyStatusFor computes scheduled/active/expired from dates (screen 5 table)", () => {

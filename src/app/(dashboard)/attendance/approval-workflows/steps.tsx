@@ -59,6 +59,9 @@ export interface AwStepProps {
   onAddProxy?: (row: { approverPerson: string; proxyPerson: string; startDate: string; endDate: string; scope: string }) => void;
   onDeleteProxy?: (id: string) => void;
   proxySaving?: boolean;
+  /* BUG_040: the page persists a level deletion immediately (workflow-config
+   * PUT) so the level does not reappear after leaving. */
+  onDeleteLevel?: (nextDraft: ApprovalWorkflowDraft) => void;
 }
 
 const ALL_ORG = { value: '', label: 'Select Organization' };
@@ -105,12 +108,21 @@ export function StepHierarchy(p: AwStepProps) {
 
   const removeLevel = (i: number) => {
     if (draft.levels.length <= 1) return; // keep at least one level
+    /* BUG_040: QA confirms the delete before it happens. */
+    if (!window.confirm('Delete this level?')) return;
     const next = draft.levels.filter((_, idx) => idx !== i);
     /* BUG_039: keep auto-titles aligned with positions — a "Level 3"
      * that slid up to position 2 after the delete becomes "Level 2", so
      * the popup ("Edit level {index + 1}") and the card always agree. */
-    set('levels', renumberLevelTitles(next));
+    const renumbered = renumberLevelTitles(next);
+    set('levels', renumbered);
     setEditing(null);
+    setPendingAdd(null);
+    /* BUG_040: persist the shortened chain immediately — leaving and
+     * returning must not resurrect the deleted level. The page skips the
+     * PUT when the remaining draft is invalid and tells the user to save
+     * the workflow once the highlighted fields are fixed. */
+    p.onDeleteLevel?.({ ...draft, levels: renumbered });
   };
 
   return (
