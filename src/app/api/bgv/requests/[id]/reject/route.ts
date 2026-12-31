@@ -22,6 +22,16 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     const reqRows = await db.$queryRawUnsafe(`SELECT * FROM "BgvRequest" WHERE "id"=$1 LIMIT 1`, requestId).catch(() => []) as any[];
     if (reqRows.length === 0) return NextResponse.json({ error: 'Not found' }, { status: 404, headers: CORS });
     if (reqRows[0].status === 'rejected_by_hr') return NextResponse.json({ error: 'Already rejected' }, { status: 409, headers: CORS });
+    // BUG-BGV-004 (QA E2E 2026-12-31): the final rejection must also be based
+    // on a vendor report — reject only from 'submitted_for_hr_review'
+    // (matches the approve guard; a case the vendor never submitted cannot be
+    // decided — otherwise the whole verification flow is bypassed).
+    if (reqRows[0].status !== 'submitted_for_hr_review') {
+      return NextResponse.json({
+        error: `Case is '${reqRows[0].status}' — rejection is only possible after the vendor submits the report (status 'submitted_for_hr_review').`,
+        code: 'NOT_SUBMITTED_FOR_REVIEW',
+      }, { status: 409, headers: CORS });
+    }
 
     await db.$executeRawUnsafe(`UPDATE "BgvReport" SET "hrDecision"='rejected',"hrDecisionById"=$1,"hrDecisionAt"=NOW(),"hrDecisionReason"=$2 WHERE "bgvRequestId"=$3 AND "version" = (SELECT MAX("version") FROM "BgvReport" WHERE "bgvRequestId"=$3)`, auth.userId, reason, requestId).catch(() => 0);
     await db.$executeRawUnsafe(`UPDATE "BgvRequest" SET "status"='rejected_by_hr',"updatedAt"=NOW() WHERE "id"=$1`, requestId);

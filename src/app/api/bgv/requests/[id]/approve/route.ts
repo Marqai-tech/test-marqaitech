@@ -25,6 +25,18 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     if (['rejected_by_hr', 'cancelled'].includes(bgvReq.status)) {
       return NextResponse.json({ error: `Case is ${bgvReq.status} — it cannot be approved.` }, { status: 409, headers: CORS });
     }
+    // BUG-BGV-004 (QA E2E 2026-12-31): approval is only valid AFTER the vendor
+    // submitted a report. Approving a case that is still awaiting_assignment /
+    // assigned / rework_required / awaiting_information bypassed the whole
+    // vendor verification flow (no completed checks, no report) and cleared
+    // the candidate — caught live: HR approved a case the vendor never
+    // submitted. Approval requires status 'submitted_for_hr_review'.
+    if (bgvReq.status !== 'submitted_for_hr_review') {
+      return NextResponse.json({
+        error: `Case is '${bgvReq.status}' — approval is only possible after the vendor submits the report (status 'submitted_for_hr_review').`,
+        code: 'NOT_SUBMITTED_FOR_REVIEW',
+      }, { status: 409, headers: CORS });
+    }
 
     // Update the LATEST submitted report version + request status.
     await db.$executeRawUnsafe(`UPDATE "BgvReport" SET "hrDecision"='approved',"hrDecisionById"=$1,"hrDecisionAt"=NOW(),"hrDecisionReason"=$2 WHERE "bgvRequestId"=$3 AND "version" = (SELECT MAX("version") FROM "BgvReport" WHERE "bgvRequestId"=$3)`, auth.userId, reason || null, requestId).catch(() => 0);
