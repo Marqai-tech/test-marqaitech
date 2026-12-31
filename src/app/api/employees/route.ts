@@ -10,6 +10,8 @@ import { ensureEmployeeWriteColumns } from '@/lib/employee-profile-columns';
 import { computeExperienceYearsFromRows } from '@/lib/employee-experience';
 import { replaceEmployeeExperience, replaceEmployeeSkills, replaceEmployeeDependents, replaceEmployeeAchievements } from '@/lib/employee-row-collections';
 import { loadEmployeeSetting } from '@/lib/employee-config';
+import { summarizeInvitationDelivery } from '@/lib/invitation-delivery';
+import type { InvitationDeliveryCode } from '@/lib/invitation-delivery';
 import {
   getEmpModuleRules,
   empDenyReason,
@@ -2424,7 +2426,7 @@ export async function POST(request: Request) {
         tempValidityHours && tempValidityHours > 0
           ? Math.max(1, Math.min(inviteExpiryDays, Math.ceil(tempValidityHours / 24)))
           : inviteExpiryDays;
-      let invitationResult: { token?: string; onboardingLink?: string; expiresAt?: Date; username?: string; password?: string; emailSent?: boolean; emailError?: string; status?: 'sent' | 'failed' | 'scheduled' | 'not_sent'; failed?: boolean } | null = null;
+      let invitationResult: { token?: string; onboardingLink?: string; loginUrl?: string; expiresAt?: Date; username?: string; password?: string; emailSent?: boolean; emailError?: string; usedFallbackFrom?: boolean; deliveryCode?: InvitationDeliveryCode; deliveryNote?: string; status?: 'sent' | 'failed' | 'scheduled' | 'not_sent'; failed?: boolean } | null = null;
       let invitationError: string | null = null;
       // BUG_505 — the username follows Settings → Login Credentials → Username
       // Format (shared by the invite and the auto-create paths below):
@@ -2671,6 +2673,7 @@ export async function POST(request: Request) {
           // lifecycle where it is, alerts HR in-app and leaves Resend available.
           let emailSent = false;
           let emailError: string | undefined;
+          let usedFallbackFrom = false;
           let inviteFailed = false;
           if (sendInvitation === 'now') {
             await db.employeeInvitation.update({
@@ -2718,6 +2721,7 @@ export async function POST(request: Request) {
               );
               emailSent = delivery.emailSent;
               emailError = delivery.emailError;
+              usedFallbackFrom = delivery.usedFallbackFrom;
 
               // BUG_505 — "Send a copy to the reporting manager": after a REAL
               // delivery the manager gets a short FYI (no password). Best-effort.
@@ -2825,13 +2829,22 @@ export async function POST(request: Request) {
           }
 
           const origin = new URL(request.url).origin;
+          // Classified delivery reason ("No email provider configured", "Resend
+          // sandbox — recipient did not receive it", provider error …) so the
+          // Add Employee card can say exactly why nothing arrived and offer the
+          // link + credentials to share manually.
+          const deliverySummary = summarizeInvitationDelivery({ emailSent, emailError, usedFallbackFrom });
           invitationResult = {
             token,
             onboardingLink: `${origin}/onboarding-portal?token=${token}`,
+            loginUrl: `${origin}/login`,
             expiresAt,
             username,
             password: tempPassword,
             emailSent,
+            usedFallbackFrom,
+            deliveryCode: deliverySummary.code,
+            deliveryNote: deliverySummary.note,
             emailError,
             // BUG_483 — honest outcome for the UI: 'sent' | 'failed' | 'scheduled'
             status: inviteFailed ? 'failed' : emailSent ? 'sent' : 'scheduled',
@@ -2861,10 +2874,12 @@ export async function POST(request: Request) {
               invitationResult = {
                 username,
                 password: tempPassword,
+                loginUrl: `${new URL(request.url).origin}/login`,
                 emailSent: false,
                 // honest outcome: account created, NO email sent
                 status: 'not_sent',
                 failed: false,
+                deliveryNote: 'No email was sent — you chose "Don\'t send yet". Share the login details below with the employee.',
               };
             } else {
               invitationError = `Login account could not be created: ${userCreateError || 'unknown error'}`;

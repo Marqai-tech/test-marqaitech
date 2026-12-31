@@ -19,6 +19,10 @@ import '../emp-styles.css';
 import { EMPLOYMENT_TYPE_OPTIONS, seriesAppliesToAll, seriesAppliesToTypes } from '@/lib/employee-module-rules';
 // BUG_401 — the preview modal renders the SAME model the server emails.
 import { buildInvitationEmailPreview } from '@/lib/invitation-email';
+// Invitation delivery honesty — the result card names the REAL outcome and,
+// when the email did not arrive, classifies why (no provider / Resend sandbox /
+// provider error) so HR can share the invitation manually instead.
+import { summarizeInvitationDelivery } from '@/lib/invitation-delivery';
 // BUG_554 — PF Member ID preview from the selected plant's PF sub code (pure
 // helpers shared with POST /api/employees, which issues the real number).
 import { composePfMemberId } from '@/lib/employee-id-format';
@@ -99,7 +103,42 @@ type SectionCfg = Record<string, unknown>;
 type SeriesInfo = { id?: string; name: string; prefix?: string | null; separator?: string | null; digits?: number | null; suffix?: string | null; startNumber?: number | null; lastIssuedNumber?: number | null; lastIssuedCode?: string | null; includeDepartmentCode?: boolean | null; appliesTo?: string | null; isActive?: boolean | null };
 type ModuleConfig = { sections?: Record<string, SectionCfg | undefined>; series?: SeriesInfo[]; departments?: { name: string; code?: string | null }[] };
 type NoticeRowInfo = { type?: string; noticeAfter?: number; noticeInProbation?: number; probationMonths?: number };
-type DoneState = { id: string; dbId: string | null; mode: string; name: string; email: string; doj: string; invitation: { username?: string; password?: string; onboardingLink?: string; emailSent?: boolean; emailError?: string; status?: string } | null; message: string | null; invitationFailed?: boolean; invitationError?: string };
+type DoneInvitation = { username?: string; password?: string; onboardingLink?: string; loginUrl?: string; expiresAt?: string; emailSent?: boolean; emailError?: string; usedFallbackFrom?: boolean; deliveryCode?: string; deliveryNote?: string; status?: string; failed?: boolean };
+type DoneState = { id: string; dbId: string | null; mode: string; name: string; email: string; doj: string; inviteMode: string; invitation: DoneInvitation | null; message: string | null; invitationFailed?: boolean; invitationError?: string };
+
+/**
+ * Invitation delivery outcome for the Add Employee result card — the ONE
+ * source for both the steps banner and the progress rows, so a provider
+ * failure reads "Invite failed" (never "Invitation sent") and an unsaved
+ * form stays neutral instead of promising an email that may never go out.
+ */
+function inviteOutcome(done: DoneState | null): { label: string; sub: string; failed: boolean; tone: 'green' | 'red' | 'blue' } {
+  if (!done) {
+    return { label: 'Invitation', sub: 'Sent by email (or shared manually) — the status shows the real result', failed: false, tone: 'blue' };
+  }
+  const inv = done.invitation;
+  if (done.inviteMode === 'later' || inv?.status === 'not_sent') {
+    return {
+      label: 'Invitation not sent',
+      sub: done.invitationError || inv?.deliveryNote || 'No email was sent ("Don\'t send yet") — share the login details manually',
+      failed: !!done.invitationError,
+      tone: done.invitationError ? 'red' : 'blue',
+    };
+  }
+  if (done.invitationFailed || inv?.status === 'failed') {
+    const note = inv?.deliveryNote
+      || done.invitationError || inv?.emailError
+      || summarizeInvitationDelivery({ emailSent: false, emailError: null }).note;
+    return { label: 'Invite failed - email not delivered', sub: note, failed: true, tone: 'red' };
+  }
+  if (done.inviteMode === 'schedule' || inv?.status === 'scheduled') {
+    return { label: 'Invitation scheduled', sub: 'The email goes out on the chosen date', failed: false, tone: 'blue' };
+  }
+  if (inv?.emailSent) {
+    return { label: 'Invitation sent', sub: `Invitation email delivered to ${done.email || 'the employee'}`, failed: false, tone: 'green' };
+  }
+  return { label: 'Invitation not delivered', sub: inv?.deliveryNote || inv?.emailError || 'No confirmation from the email provider — share the invitation manually', failed: true, tone: 'red' };
+}
 // BUG_503 — one row of the Drafts list (GET /api/employees/drafts).
 type DraftRow = { id: string; name: string; createdBy?: string; createdByName?: string; createdAt?: string; updatedAt?: string };
 // Bug sheet: no dummy/hardcoded defaults for values that come from the
@@ -199,6 +238,10 @@ export default function AddEmployeePage() {
   const [submitting, setSubmitting] = useState(false);
   // BUG_483/400 — the success modal's Resend (New Joiners invite flow) guard
   const [resending, setResending] = useState(false);
+  // Share manually block — the temporary password is masked until HR reveals it
+  const [showPwd, setShowPwd] = useState(false);
+  // "Reset password" (POST /api/employees/credentials) guard for the same block
+  const [resetting, setResetting] = useState(false);
   // BUG_503 — Save Draft persists to /api/employees/drafts (Setting-table
   // backed). draftId tracks the draft being edited (null = new draft); the
   // Drafts panel below lists every saved draft for the tenant.
@@ -1184,6 +1227,9 @@ export default function AddEmployeePage() {
         name,
         email: f.email,
         doj: f.doj,
+        // Snapshot of the radio HR chose — the result card must not re-read
+        // the (resettable) form to know whether an email was expected.
+        inviteMode: f.invite,
         invitation: data.invitation || null,
         message: data.message || null,
         // BUG_483 — a failed invitation (provider error or one the server could
@@ -1191,6 +1237,7 @@ export default function AddEmployeePage() {
         invitationFailed: !!data.invitationFailed || (data.invitation ? !data.invitation.emailSent && !!data.invitation.failed : false),
         invitationError: data.invitationError || data.invitation?.emailError || null,
       });
+      setShowPwd(false);
       toast(data.message || `Employee created · ${savedEmployeeId}`, data.invitationFailed || data.invitation?.failed ? 'red' : 'green');
     } catch (e) {
       toast(`Error: ${(e as Error).message || 'Failed to create employee'}`, 'red');
@@ -1203,6 +1250,101 @@ export default function AddEmployeePage() {
     setF(INIT); setTried(false); setDone(null); setAvatar(null);
     // BUG_505 — fresh form → the Invite-mode default applies again.
     setInviteTouched(false); setInviteModeSeen(null);
+    setShowPwd(false);
+  };
+
+  // Invitation delivery honesty — Share manually → "Reset password": the
+  // Directory → Login Credentials flow (POST /api/employees/credentials, no
+  // email) issues a fresh temporary password for this employee, which the card
+  // then shows for HR to share. Used when the create/invite response did not
+  // include the account's temporary password.
+  const resetPassword = async () => {
+    if (!done?.dbId || resetting) return;
+    setResetting(true);
+    try {
+      const res = await fetch(apiUrl('/api/employees/credentials'), {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'selected', employeeIds: [done.dbId], notifyEmail: false, forceChange: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const rows: { username?: string; password?: string; success?: boolean; error?: string }[] = Array.isArray(data.results) ? data.results : [];
+      const row = rows.find(r => r.success) || rows[0] || null;
+      if (!res.ok || !row?.success) {
+        toast(`Could not reset the password: ${row?.error || data.error || res.statusText || 'Unknown error'}`, 'red');
+        return;
+      }
+      setShowPwd(false);
+      setDone(d => (d ? { ...d, invitation: { ...(d.invitation || {}), username: row.username || d.invitation?.username, password: row.password || '' } } : d));
+      toast('New temporary password issued — share it below (no email was sent)', 'blue');
+    } catch (e) {
+      toast(`Could not reset the password: ${(e as Error).message}`, 'red');
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  // BUG_400/483 — Resend goes through the New Joiners invite flow (POST
+  // /api/employees/invite, explicit send): it re-issues the temporary password
+  // and emails the SAME template with real credentials, reporting the REAL
+  // delivery result. The card adopts the fresh credentials (the previous
+  // password stops working) and the real outcome — never "delivered" when the
+  // provider did not accept the message.
+  const resendInvitation = async () => {
+    if (!done?.dbId || resending) return;
+    setResending(true);
+    try {
+      const res = await fetch(apiUrl('/api/employees/invite'), {
+        method: 'POST',
+        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ employeeId: done.dbId, employeeIds: [done.dbId], mode: 'selected', send: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      type InviteRow = { username?: string; password?: string; onboardingLink?: string; emailSent?: boolean; error?: string; emailWarning?: string; usedFallbackFrom?: boolean; deliveryCode?: string; deliveryNote?: string };
+      const row: InviteRow | undefined = Array.isArray(data.results) ? data.results[0] : undefined;
+      if (!res.ok) {
+        toast(`Resend failed: ${data.error || res.statusText || 'Unknown error'}`, 'red');
+        return;
+      }
+      const fresh = {
+        username: row?.username || done.invitation?.username,
+        password: row?.password || done.invitation?.password,
+        onboardingLink: row?.onboardingLink || done.invitation?.onboardingLink,
+      };
+      if (row?.emailSent && Number(data.summary?.emailsSent || 0) > 0) {
+        setShowPwd(false);
+        setDone(d => (d ? {
+          ...d,
+          // A delivered resend IS a sent invitation — even when the record was
+          // first saved with "Don't send yet".
+          inviteMode: 'now',
+          invitationFailed: false,
+          invitationError: undefined,
+          invitation: { ...(d.invitation || {}), ...fresh, emailSent: true, failed: false, status: 'sent', emailError: undefined, usedFallbackFrom: false, deliveryCode: 'delivered', deliveryNote: undefined },
+        } : d));
+        toast(`Invitation email delivered to ${done.email || 'the employee'} — fresh login credentials were sent`, 'green');
+        return;
+      }
+      const reason = row?.error || row?.emailWarning || data.adminWarning || data.settingsNotice || data.autoCreateNotice || data.message || 'unknown reason';
+      setDone(d => (d ? {
+        ...d,
+        inviteMode: 'now',
+        invitationFailed: true,
+        invitationError: reason,
+        invitation: {
+          ...(d.invitation || {}), ...fresh,
+          emailSent: false, failed: true, status: 'failed', emailError: reason,
+          usedFallbackFrom: !!row?.usedFallbackFrom,
+          deliveryCode: row?.deliveryCode,
+          deliveryNote: row?.deliveryNote || summarizeInvitationDelivery({ emailSent: false, emailError: reason, usedFallbackFrom: !!row?.usedFallbackFrom }).note,
+        },
+      } : d));
+      toast(`Resend did NOT deliver: ${reason}`, 'red');
+    } catch (e) {
+      toast(`Resend failed: ${(e as Error).message}`, 'red');
+    } finally {
+      setResending(false);
+    }
   };
 
   return (
@@ -1214,11 +1356,16 @@ export default function AddEmployeePage() {
           <Btn icon="file" onClick={() => submit('draft')}>Save Draft</Btn>
         </>} />
 
-      {/* Steps banner */}
+      {/* Steps banner — the invitation step reflects the REAL outcome once the
+          employee is saved (sent / scheduled / not sent / failed + reason); it
+          never promises "Invitation sent" before or after a failed delivery. */}
       <div className="ae-steps">
-        {[['HR creates employee', 'You are here'], ['Employee ID generated', 'Automatic'], ['Invitation sent', 'Personal / company email'], ['Employee completes profile', 'In ESS'], ['Documents uploaded', 'In ESS'], ['HR verifies', 'Onboarding tracker →'], ['Employee activated', 'HR Head approval']].map(([t, s], i) => (
-          <div key={t} className={`ae-st ${i === 0 ? 'on' : ''}`}><span>{i + 1}</span><div><b>{t}</b><small>{s}</small></div></div>
-        ))}
+        {(() => {
+          const inv = inviteOutcome(done);
+          return [['HR creates employee', done ? 'Saved' : 'You are here'], ['Employee ID generated', done ? done.id : 'Automatic'], [inv.label, inv.sub], ['Employee completes profile', 'In ESS'], ['Documents uploaded', 'In ESS'], ['HR verifies', 'Onboarding tracker →'], ['Employee activated', 'HR Head approval']].map(([t, s], i) => (
+            <div key={t} className={`ae-st ${i === 0 && !done ? 'on' : ''}`}><span>{i + 1}</span><div><b style={i === 2 && inv.failed ? { color: '#dc2626' } : i === 2 && inv.tone === 'green' ? { color: '#15803d' } : undefined}>{t}</b><small style={i === 2 && inv.failed ? { color: '#b91c1c' } : undefined}>{s}</small></div></div>
+          ));
+        })()}
       </div>
 
       {/* BUG_503 — Drafts panel: shown when the tenant has saved drafts. Each
@@ -1892,105 +2039,115 @@ export default function AddEmployeePage() {
         )}
       </Modal>
 
-      {/* Success — BUG-09/10/11: show credentials + email status */}
+      {/* Success — BUG-09/10/11: show credentials + email status. Invitation
+          delivery honesty: the card ALWAYS states whether the email really went
+          out (with the provider's reason when it did not) and offers everything
+          HR needs to share the invitation manually instead. */}
       <Modal open={!!done} onClose={() => setDone(null)} w={620} title="Employee created" sub={done && `${done.name} · ${done.id}`}
         footer={done && <><Btn onClick={reset}>Add another employee</Btn><Btn variant="primary" icon="eye" onClick={() => router.push('/employees/onboarding-tracker')}>Go to Onboarding Tracker</Btn></>}>
         {done && <div className="send-prog">
           {(() => {
-            // BUG_483 - the invitation step names the REAL outcome: a provider
-            // failure reads "Invite failed" (never "Invitation sent"), a queued
-            // send reads "Invitation scheduled".
-            const inviteFailedNow = !!done.invitationFailed || done.invitation?.status === 'failed';
-            const inviteLabel = f.invite === 'later'
-              ? 'Invitation not sent'
-              : inviteFailedNow
-                ? 'Invite failed - email not delivered'
-                : f.invite === 'schedule' || done.invitation?.status === 'scheduled'
-                  ? 'Invitation scheduled'
-                  : 'Invitation sent';
-            const inviteSub = inviteFailedNow
-              ? (done.invitationError || done.invitation?.emailError || 'Fix the email provider (Resend / SMTP), then Resend below')
-              : done.email;
-            return [['Employee record created', 'userCheck', 'Status: Pending Joining', false], ['Employee ID generated', 'idcard', done.id, false], [inviteLabel, 'send', inviteSub, inviteFailedNow], ['ESS profile assigned', 'list', `${essCardRows.filter(([, r]) => r === 'Required').length} sections required`, false]].map(([l, ic, s, bad], i) =>
-              <div key={String(l)} className="sp-row" style={{ animationDelay: `${i * 0.12}s` }}><span className="ic-sq"><Icon name={ic} size={14} /></span><div><b className="sm">{l}</b><div className="muted xs">{s}</div></div><Icon name={bad ? 'alert' : 'check'} size={14} stroke={2.6} style={{ color: bad ? '#ef4444' : '#16a34a' }} /></div>);
+            // BUG_483 - the invitation step names the REAL outcome (shared with
+            // the steps banner): a provider failure reads "Invite failed" with
+            // the classified reason, never "Invitation sent".
+            const inv = inviteOutcome(done);
+            return [['Employee record created', 'userCheck', 'Status: Pending Joining', false], ['Employee ID generated', 'idcard', done.id, false], [inv.label, inv.failed ? 'alert' : 'send', inv.sub, inv.failed], ['ESS profile assigned', 'list', `${essCardRows.filter(([, r]) => r === 'Required').length} sections required`, false]].map(([l, ic, s, bad], i) =>
+              <div key={String(l)} className="sp-row" style={{ animationDelay: `${i * 0.12}s` }}><span className="ic-sq"><Icon name={ic} size={14} /></span><div><b className="sm">{l}</b><div className="muted xs">{s}</div></div><Icon name={bad ? 'alert' : i === 2 && inv.tone === 'blue' ? 'clock' : 'check'} size={14} stroke={2.6} style={{ color: bad ? '#ef4444' : i === 2 && inv.tone === 'blue' ? '#2563eb' : '#16a34a' }} /></div>);
           })()}
 
-          {/* BUG-09: Show generated credentials. BUG_505 — with "Don't send
-              yet" the account is still auto-created (Employee Settings), so the
-              credentials are shown for HR to share securely. */}
-          {done.invitation?.username && done.invitation?.password && (
-            <div style={{ marginTop: 16, padding: '14px 16px', background: '#f0fdf4', border: '1px solid #10b981', borderRadius: 8 }}>
-              <div className="strong sm" style={{ marginBottom: 10, color: '#065f46' }}>{f.invite === 'later' ? 'Login account created — no email sent' : 'Login Credentials Generated'}</div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '6px 12px', fontSize: 13 }}>
-                <span className="muted">Username:</span><span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{done.invitation.username}</span>
-                <span className="muted">Password:</span><span style={{ fontFamily: 'monospace', fontWeight: 700, background: '#d1fae5', padding: '2px 8px', borderRadius: 4, border: '1px solid #10b981' }}>{done.invitation.password}</span>
-              </div>
-              <div className="muted xs" style={{ marginTop: 8 }}>Share these securely with the employee. They will be prompted to change the password on first login.</div>
-            </div>
-          )}
-
-          {/* BUG-10/17: Show email delivery status + resend option */}
-          {((done.invitation || done.invitationFailed) && f.invite !== 'later') && (
-            <div style={{ marginTop: 8, padding: '10px 14px', background: done.invitation?.emailSent ? '#f0fdf4' : '#fef2f2', border: `1px solid ${done.invitation?.emailSent ? '#10b981' : '#ef4444'}`, borderRadius: 8 }}>
-              <div className="row g8" style={{ alignItems: 'center' }}>
-                <Icon name={done.invitation?.emailSent ? 'check' : 'alert'} size={14} style={{ color: done.invitation?.emailSent ? '#16a34a' : '#ef4444' }} />
-                <span className="sm strong">
-                  {/* BUG_483 - honest status: "Invite failed" with the reason, never "delivered" */}
-                  {done.invitation?.emailSent
-                    ? (done.invitation.status === 'scheduled' ? 'Invitation scheduled - the email goes out on the chosen date' : `Invitation email delivered to ${done.email || 'the employee'}`)
-                    : 'Invite failed - the email was NOT delivered (use Resend below or share the onboarding link)'}
-                </span>
-              </div>
-              {(done.invitationError || done.invitation?.emailError) && <div className="muted xs" style={{ marginTop: 4 }}>{done.invitationError || done.invitation?.emailError}</div>}
-              {!done.invitation?.emailSent && done.dbId && (
-                <div style={{ marginTop: 8 }}>
-                  {/* BUG_400/483 — Resend goes through the New Joiners invite flow
-                      (POST /api/employees/invite, explicit send): it re-issues the
-                      temporary password and emails the SAME template with real
-                      credentials, and reports the real delivery result. */}
-                  <Btn small icon="send" disabled={!!resending} onClick={async () => {
-                    setResending(true);
-                    try {
-                      const res = await fetch(apiUrl('/api/employees/invite'), {
-                        method: 'POST',
-                        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ employeeId: done.dbId, employeeIds: [done.dbId], mode: 'selected', send: true }),
-                      });
-                      const data = await res.json().catch(() => ({}));
-                      // EMAIL DELIVERY HONESTY: the resend endpoint now really
-                      // sends and reports emailSent/emailError — surface both,
-                      // never claim success when the joiner got nothing.
-                      if (res.ok && data.emailSent) {
-                        toast(`Invitation email delivered to ${data.emailTarget || 'the employee'}`, 'blue');
-                      } else if (res.ok && Number(data.summary?.emailsSent) > 0) {
-                        toast(`Invitation email delivered — fresh login credentials sent to ${done.email || 'the employee'}`, 'green');
-                        setDone(d => (d ? { ...d, invitationFailed: false, invitationError: undefined, invitation: { ...(d.invitation || {}), emailSent: true, failed: false, status: 'sent' } } : d));
-                      } else if (res.ok) {
-                        const firstErr = (data.results || []).find((r: { error?: string }) => r.error)?.error;
-                        toast(`Resend did NOT deliver: ${firstErr || data.error || data.settingsNotice || data.message || 'unknown reason'}`, 'red');
-                      } else {
-                        toast(`Resend failed: ${data.error || res.statusText || 'Unknown error'}`, 'red');
-                      }
-                    } catch (e) {
-                      toast(`Resend failed: ${(e as Error).message}`, 'red');
-                    } finally {
-                      setResending(false);
-                    }
-                  }}>Resend Invitation Email</Btn>
+          {/* BUG-10/17: email delivery status — shown for EVERY invite mode (sent /
+              scheduled / not sent / failed), so the card never implies an email
+              went out that the joiner did not receive. */}
+          {(() => {
+            const inv = inviteOutcome(done);
+            const delivered = !!done.invitation?.emailSent;
+            const scheduled = !delivered && (done.inviteMode === 'schedule' || done.invitation?.status === 'scheduled');
+            const notSent = done.inviteMode === 'later' || done.invitation?.status === 'not_sent';
+            const detail = done.invitationError || done.invitation?.emailError;
+            const bg = inv.tone === 'green' ? '#f0fdf4' : inv.tone === 'red' ? '#fef2f2' : '#eff6ff';
+            const bd = inv.tone === 'green' ? '#10b981' : inv.tone === 'red' ? '#ef4444' : '#bfdbfe';
+            const fg = inv.tone === 'green' ? '#16a34a' : inv.tone === 'red' ? '#ef4444' : '#2563eb';
+            return (
+              <div role="status" style={{ marginTop: 8, padding: '10px 14px', background: bg, border: `1px solid ${bd}`, borderRadius: 8 }}>
+                <div className="row g8" style={{ alignItems: 'center' }}>
+                  <Icon name={inv.tone === 'green' ? 'check' : inv.tone === 'red' ? 'alert' : 'clock'} size={14} style={{ color: fg }} />
+                  <span className="sm strong">
+                    {delivered
+                      ? `Invitation email delivered to ${done.email || 'the employee'}`
+                      : scheduled
+                        ? 'Invitation scheduled — the email goes out on the chosen date (not sent yet)'
+                        : notSent
+                          ? 'No invitation email was sent — "Don\'t send yet" was selected'
+                          : 'Invite failed — the email was NOT delivered'}
+                  </span>
                 </div>
-              )}
-            </div>
-          )}
+                {!delivered && <div className="xs" style={{ marginTop: 4, color: '#334155' }}>{inv.sub}</div>}
+                {detail && detail !== inv.sub && <div className="muted xs" style={{ marginTop: 4 }}>Provider detail: {detail}</div>}
+                {inv.tone === 'red' && done.dbId && (
+                  <div style={{ marginTop: 8 }}>
+                    <Btn small icon="send" disabled={!!resending} onClick={resendInvitation}>{resending ? 'Sending…' : 'Resend Invitation Email'}</Btn>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
-          {/* Onboarding link */}
-          {done.invitation?.onboardingLink && <div style={{ marginTop: 12, padding: '12px 14px', background: '#f0f7ff', border: '1px solid #bfdbfe', borderRadius: 8 }}>
-            <div className="strong sm" style={{ marginBottom: 6, color: '#1e40af' }}>Onboarding Invitation Link</div>
-            <div className="muted xs" style={{ marginBottom: 8 }}>Share this secure link with the employee (expires in 7 days):</div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              <input className="inp" readOnly value={done.invitation.onboardingLink} style={{ flex: 1, fontSize: 12 }} />
-              <Btn small icon="copy" onClick={() => { navigator.clipboard?.writeText(done.invitation?.onboardingLink || ''); toast('Invitation link copied', 'blue'); }}>Copy</Btn>
-            </div>
-          </div>}
+          {/* BUG-09: Share manually — always available: username, masked
+              temporary password (reveal + copy) and the links. BUG_505 — with
+              "Don't send yet" the account is still auto-created (Employee
+              Settings), so the credentials are shown for HR to share securely.
+              When the server did not return a password, say so and offer
+              "Reset password" (the Directory → Login Credentials flow) instead
+              of pretending. */}
+          {(() => {
+            const inv = done.invitation;
+            const username = inv?.username || '';
+            const password = inv?.password || '';
+            const link = inv?.onboardingLink || '';
+            const loginUrl = inv?.loginUrl || '';
+            if (!username && !password && !link && !done.dbId) return null;
+            const failed = inviteOutcome(done).failed;
+            const copy = (value: string, label: string) => { navigator.clipboard?.writeText(value); toast(`${label} copied`, 'blue'); };
+            return (
+              <div style={{ marginTop: 12, padding: '12px 14px', background: '#fffbeb', border: '1px solid #fcd34d', borderRadius: 8 }}>
+                <div className="strong sm" style={{ marginBottom: 4, color: '#92400e' }}>
+                  {failed ? 'Share manually — the employee did not receive the email' : 'Share manually (optional)'}
+                </div>
+                <div className="muted xs" style={{ marginBottom: 10 }}>Share these through a secure channel (not a group chat). The employee must set a new password the first time they sign in.</div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr auto', gap: '8px 12px', alignItems: 'center', fontSize: 13 }}>
+                  {username && <>
+                    <span className="muted">Username</span>
+                    <span style={{ fontFamily: 'monospace', fontWeight: 600, wordBreak: 'break-all' }}>{username}</span>
+                    <Btn small variant="ghost" icon="copy" onClick={() => copy(username, 'Username')}>Copy</Btn>
+                  </>}
+                  <span className="muted">Password</span>
+                  {password
+                    ? <>
+                        <span style={{ fontFamily: 'monospace', fontWeight: 700, background: '#d1fae5', padding: '2px 8px', borderRadius: 4, border: '1px solid #10b981', wordBreak: 'break-all' }}>{showPwd ? password : '••••••••••••'}</span>
+                        <span className="row g8" style={{ flexWrap: 'nowrap' }}>
+                          <Btn small variant="ghost" icon="eye" onClick={() => setShowPwd(v => !v)} aria-label={showPwd ? 'Hide temporary password' : 'Reveal temporary password'}>{showPwd ? 'Hide' : 'Reveal'}</Btn>
+                          <Btn small icon="copy" onClick={() => copy(password, 'Temporary password')}>Copy</Btn>
+                        </span>
+                      </>
+                    : <>
+                        <span className="xs" style={{ color: '#92400e' }}>Not available — the server did not return the temporary password (it was only ever placed in the invitation email). Reset it to issue a new one.</span>
+                        <Btn small icon="key" disabled={!done.dbId || !!resetting} onClick={resetPassword}>{resetting ? 'Resetting…' : 'Reset password'}</Btn>
+                      </>}
+                  {loginUrl && <>
+                    <span className="muted">Sign-in page</span>
+                    <span style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all' }}>{loginUrl}</span>
+                    <Btn small variant="ghost" icon="copy" onClick={() => copy(loginUrl, 'Sign-in link')}>Copy</Btn>
+                  </>}
+                  {link && <>
+                    <span className="muted">Onboarding link</span>
+                    <span style={{ fontFamily: 'monospace', fontSize: 12, wordBreak: 'break-all' }}>{link}</span>
+                    <Btn small variant="ghost" icon="copy" onClick={() => copy(link, 'Invitation link')}>Copy</Btn>
+                  </>}
+                </div>
+                {link && <div className="muted xs" style={{ marginTop: 8 }}>The onboarding link expires on {done.invitation?.expiresAt ? new Date(done.invitation.expiresAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : 'the date configured in Settings → Invite'} — the employee can also sign in with the username and password above.</div>}
+              </div>
+            );
+          })()}
         </div>}
       </Modal>
     </div>

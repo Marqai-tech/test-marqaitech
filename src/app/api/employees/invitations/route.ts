@@ -4,6 +4,7 @@ import { getAuthInfo } from '@/lib/companyScope';
 import { createInvitation, writeAuditLog, INVITATION_DEFAULT_EXPIRY_DAYS } from '@/lib/employee-lifecycle';
 import { ensureSchemaSynced } from '@/lib/schema-sync';
 import { getEmpModuleRules, empDenyReason } from '@/lib/employee-module-rules';
+import { summarizeInvitationDelivery } from '@/lib/invitation-delivery';
 
 // §4.4 — HR sends an onboarding invitation (creates a secure expiring token)
 export async function POST(request: Request) {
@@ -119,6 +120,7 @@ export async function POST(request: Request) {
     // invitation row only reads 'sent' once the provider confirmed delivery.
     let emailSent = false;
     let emailError: string | undefined;
+    let usedFallbackFrom = false;
     const origin = new URL(request.url).origin;
     const onboardingLink = `${origin}/onboarding-portal?token=${token}`;
     if (emailTargetResolved) {
@@ -159,6 +161,7 @@ export async function POST(request: Request) {
         );
         emailSent = delivery.emailSent;
         emailError = delivery.emailError;
+        usedFallbackFrom = delivery.usedFallbackFrom;
         if (delivery.usedFallbackFrom && !emailError) {
           emailError = delivery.sandboxWarning || 'Email was sent via the Resend sandbox sender — the intended recipient did NOT receive it.';
         }
@@ -263,6 +266,11 @@ export async function POST(request: Request) {
 
     // Return the link so HR can copy it, plus an honest email delivery result
     // so the UI can warn when the invitation did NOT actually reach the joiner.
+    // `emailSent` is true ONLY when a real provider accepted the message; the
+    // classified `deliveryNote` tells HR exactly why nothing arrived (Resend
+    // sandbox, no provider configured, provider error) and that the link can be
+    // shared manually instead.
+    const summary = summarizeInvitationDelivery({ emailSent, emailError, usedFallbackFrom });
     return NextResponse.json({
       ok: true,
       token,
@@ -273,6 +281,12 @@ export async function POST(request: Request) {
       // UI can show HR the same username the joiner sees in the email.
       username,
       emailSent,
+      usedFallbackFrom,
+      deliveryCode: summary.code,
+      deliveryNote: summary.note,
+      // This resend is link-only: the temporary password is never re-emailed
+      // here, so the UI offers "Reset password" instead of a password copy.
+      credentialsIncluded: false,
       ...(emailError ? { emailError } : {}),
       message: emailSent
         ? `Invitation ${resend ? 'resent' : 'sent'} successfully — email delivered to ${emailTargetResolved}`

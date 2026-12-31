@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getPlatformDb, getDbForTenant, getDbForTenantById } from '@/lib/tenant-db';
 import { hashPassword, verifyPassword, getTokenFromHeaders, verifyToken } from '@/lib/auth';
 import { syncEssActivationOnPasswordSet } from '@/lib/ess-activation-sync';
+import { decideCurrentPasswordCheck, ENTER_CURRENT_PASSWORD_MESSAGE } from '@/lib/password-change-policy';
 
 /**
  * POST /api/auth/change-password — Task 134
@@ -12,6 +13,16 @@ import { syncEssActivationOnPasswordSet } from '@/lib/ess-activation-sync';
  * account by re-entering the CURRENT password (bcrypt verify against the row
  * that actually holds the identity), then the new password is hashed
  * (bcrypt, cost 12) and written back.
+ *
+ * FIRST-LOGIN EXCEPTION (user report: "when he tries to update his password it
+ * shows 'please enter the password'"): when the signed-in account still
+ * carries mustChangePassword=true, the temporary password was verified by the
+ * login route seconds earlier, so an EMPTY currentPassword is accepted for
+ * that one forced change (see src/lib/password-change-policy.ts). Every other
+ * caller (Settings → Change Password, or a stale tab after the flag was
+ * cleared) must still send the current password — 400 "Enter your current
+ * password" otherwise. The flag is cleared by this very change, so the
+ * exemption can never be reused.
  *
  * DB resolution follows the same ladder as GET/PATCH /api/auth/me:
  *   1. x-tenant-slug (middleware injects it from the host on every request,
@@ -36,10 +47,11 @@ import { syncEssActivationOnPasswordSet } from '@/lib/ess-activation-sync';
  * forward-only here by design).
  *
  * Errors (all 4xx, machine-readable):
- *   400 missing fields / newPassword length bounds / new == current
+ *   400 missing new password / newPassword length bounds / new == current
  *   400 password not yet set on the account (Forgot Password flow instead)
  *   401 no/invalid token
  *   404 user row vanished
+ *   400 current password missing on an account that must prove ownership
  *   400 current password incorrect
  */
 
@@ -75,9 +87,9 @@ export async function POST(request: Request) {
     const currentPassword = String(body.currentPassword || '');
     const newPassword = String(body.newPassword || '');
 
-    if (!currentPassword || !newPassword) {
+    if (!newPassword) {
       return NextResponse.json(
-        { error: 'Current password and new password are required' },
+        { error: 'Enter a new password' },
         { status: 400, headers: CORS },
       );
     }
@@ -93,7 +105,7 @@ export async function POST(request: Request) {
         { status: 400, headers: CORS },
       );
     }
-    if (newPassword === currentPassword) {
+    if (currentPassword && newPassword === currentPassword) {
       return NextResponse.json(
         { error: 'New password must be different from the current password' },
         { status: 400, headers: CORS },
@@ -153,10 +165,21 @@ export async function POST(request: Request) {
       );
     }
 
-    const currentOk = await verifyPassword(currentPassword, row.password);
-    if (!currentOk) {
-      return NextResponse.json({ error: 'Current password is incorrect' }, { status: 400, headers: CORS });
+    // First-login rule: whether the (possibly empty) current password must be
+    // checked is decided from the account's mustChangePassword flag — decided
+    // AFTER the row lookup, never from the request body alone.
+    const decision = decideCurrentPasswordCheck({ currentPassword, mustChangePassword: row.mustChangePassword });
+    if (decision === 'required') {
+      return NextResponse.json({ error: ENTER_CURRENT_PASSWORD_MESSAGE }, { status: 400, headers: CORS });
     }
+    if (decision === 'verify') {
+      const currentOk = await verifyPassword(currentPassword, row.password);
+      if (!currentOk) {
+        return NextResponse.json({ error: 'Current password is incorrect' }, { status: 400, headers: CORS });
+      }
+    }
+    // decision === 'trusted_first_login' → the login that issued this session
+    // already verified the temporary password; proceed without it.
 
     const newHash = await hashPassword(newPassword);
     // BUG_352: a successful self-service change clears the "temporary
@@ -203,7 +226,7 @@ export async function POST(request: Request) {
     }
 
     console.log(
-      `[ChangePassword] Password changed for ${row.email} (db=${db === platformDb ? 'platform' : 'tenant'}, mirrored=${mirrored})`,
+      `[ChangePassword] Password changed for ${row.email} (db=${db === platformDb ? 'platform' : 'tenant'}, mirrored=${mirrored}, currentPassword=${decision})`,
     );
 
     // HRMS_BUG_292 — first login with HR-issued credentials (the temporary
