@@ -173,12 +173,16 @@ function ApprovalWorkflowsContent() {
       const cfgKey = groupKey === 'UNIFIED' ? 'WFH' : groupKey;
       const cfg = j?.configs?.[cfgKey];
       if (cfg?.levels) {
+        /* BUG_043: the saved availability (stored inside the config's rules
+         * JSON) reloads with the draft — the chosen source must survive
+         * leave-and-return instead of resetting to the default. */
+        const cfgRules = (cfg.rules ?? {}) as Record<string, unknown>;
         const saved = {
           group: groupKey,
           name: cfg.name || `${awGroupByKey(groupKey).title} Approval Workflow`,
           levels: cfg.levels,
           requestTypes: awGroupByKey(groupKey).members,
-          availability: {},
+          availability: cfgRules.availability ?? {},
           sla: {},
         };
         const d = draftFromSaved(saved as unknown as Record<string, unknown>);
@@ -305,6 +309,9 @@ function ApprovalWorkflowsContent() {
           windowDays: 5,
           monthlyCap: 3,
           overCapAction: 'review',
+          /* BUG_043: the wizard's availability persists with every chain
+           * PUT so the chosen source survives leave-and-return. */
+          availability: payload.availability,
         },
       }),
     });
@@ -326,6 +333,8 @@ function ApprovalWorkflowsContent() {
                 windowDays: 5,
                 monthlyCap: 3,
                 overCapAction: 'review',
+                /* BUG_043: UNIFIED fan-out keeps the same availability. */
+                availability: payload.availability,
               },
             }),
           });
@@ -463,6 +472,9 @@ function ApprovalWorkflowsContent() {
             windowDays: 5,
             monthlyCap: 3,
             overCapAction: 'review',
+            /* BUG_043: the availability source chosen on Step 2 must
+             * survive Save and the leave-and-return reload. */
+            availability: payload.availability,
           },
         }),
       });
@@ -499,6 +511,8 @@ function ApprovalWorkflowsContent() {
                   windowDays: 5,
                   monthlyCap: 3,
                   overCapAction: 'review',
+                  /* BUG_043: UNIFIED fan-out keeps the same availability. */
+                  availability: payload.availability,
                 },
               }),
             });

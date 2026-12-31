@@ -30,6 +30,7 @@ import {
   LEVEL_TITLE_MAX,
   proxyStatusFor,
   escalationRecipientLabel,
+  availabilitySourceLabel,
   levelActionsLabel,
   buildSavePayload,
   draftFromSaved,
@@ -309,6 +310,34 @@ test("BUG_042: a level added or edited via the popup survives the immediate PUT 
   assert.equal(reloaded2.levels[0]!.approverRole, "vp_director");
   assert.equal(reloaded2.levels[0]!.title, "VP Review");
   assert.equal(reloaded2.levels[1]!.approverRole, "hr_admin");
+});
+
+test("BUG_043: the chosen availability source survives the save → reload round-trip and the summary labels it", () => {
+  /* QA picked "Manual mark-out only" on Step 2, saved, and the summary
+   * showed "Delegation rules + leave calendar" after the reload. */
+  const d = createDefaultApprovalDraft();
+  d.availability.source = "manual_mark_out";
+
+  /* the save payload carries the availability (the page now sends it
+   * inside the PUT rules; the route whitelists and persists it) */
+  const payload = buildSavePayload(d);
+  assert.equal(payload.availability.source, "manual_mark_out");
+
+  /* the server stores it inside the rules JSON; the reload maps the
+   * saved availability back through draftFromSaved */
+  const savedRow = { ...payload, availability: { source: "manual_mark_out" } };
+  const back = draftFromSaved(savedRow as unknown as Record<string, unknown>);
+  assert.equal(back.availability.source, "manual_mark_out");
+  assert.notEqual(back.availability.source, "delegation_leave_calendar");
+
+  /* the Finish summary shows the mapped label for every source */
+  assert.equal(availabilitySourceLabel("manual_mark_out"), "Manual mark-out only");
+  assert.equal(availabilitySourceLabel("delegation_leave_calendar"), "Delegation rules + leave calendar");
+  assert.equal(availabilitySourceLabel("none"), "Always available");
+
+  /* a saved row without availability keeps the default (fresh configs) */
+  const fresh = draftFromSaved({ ...payload, availability: {} } as unknown as Record<string, unknown>);
+  assert.equal(fresh.availability.source, "delegation_leave_calendar");
 });
 
 test("step validation: at least one request type required", () => {

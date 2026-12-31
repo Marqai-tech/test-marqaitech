@@ -27,6 +27,7 @@ import {
   renumberLevelTitles,
   levelActionsLabel,
   escalationRecipientLabel,
+  availabilitySourceLabel,
   nextLevelNumber,
   simulateRouting,
   validateLevel,
@@ -899,7 +900,7 @@ export function StepFinish(p: AwStepProps) {
         <SummaryRow label="Workflow name" value={draft.name} />
         <SummaryRow label="Levels" value={String(draft.levels.length)} />
         <SummaryRow label="Request types" value={draft.requestTypes.join(', ')} />
-        <SummaryRow label="Availability source" value={draft.availability.source === 'delegation_leave_calendar' ? 'Delegation rules + leave calendar' : draft.availability.source} />
+        <SummaryRow label="Availability source" value={availabilitySourceLabel(draft.availability.source)} />
         <SummaryRow label="SLA per level" value={`${draft.sla.slaHours} hours`} />
         <SummaryRow label="Escalation" value={`${escalationRecipientLabel(draft.sla.escalationRecipient)}${draft.sla.autoEscalate ? ' (auto)' : ''}`} />
         <SummaryRow label="Proxies" value={String(draft.proxies.length)} />

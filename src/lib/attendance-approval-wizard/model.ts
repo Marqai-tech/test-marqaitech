@@ -158,6 +158,19 @@ export interface AvailabilityDraft {
   nonResponseMeansAbsent: boolean;
 }
 
+/** BUG_043: valid availability sources — the whitelist shared by the
+ * wizard's dropdown, the workflow-config PUT sanitizer and the tests. */
+export const AW_AVAILABILITY_SOURCES = ["delegation_leave_calendar", "manual_mark_out", "none"] as const;
+
+/** BUG_043: display label for an availability source (Step 2 dropdown and
+ * the Finish summary) — never the raw enum value. */
+export function availabilitySourceLabel(v: string): string {
+  if (v === "manual_mark_out") return "Manual mark-out only";
+  if (v === "none") return "Always available";
+  if (v === "delegation_leave_calendar") return "Delegation rules + leave calendar";
+  return v;
+}
+
 /* ─── SLA draft (screen 7) ─── */
 
 export type EscalationRecipient = "next_level" | "hr_fallback" | "original";

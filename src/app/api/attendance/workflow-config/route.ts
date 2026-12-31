@@ -11,8 +11,21 @@ import {
   REQUEST_TYPES, DEFAULT_WORKFLOW_CONFIGS, processSlaOverdue,
   type AttendanceRequestType,
 } from '@/lib/attendance-workflow';
+import { AW_AVAILABILITY_SOURCES } from '@/lib/attendance-approval-wizard/model';
 
 export { OPTIONS };
+
+/* ─── BUG_043: the wizard's availability rides inside the rules JSON (the
+ * engine reads only its own keys, so the extra field is inert). Only a
+ * whitelisted source is persisted; a PUT that does not carry availability
+ * (level-delete / older callers) preserves the previously saved value. ─── */
+const AVAILABILITY_SOURCES = new Set<string>(AW_AVAILABILITY_SOURCES);
+
+function sanitizeAvailability(a: unknown): { source: string } | null {
+  if (!a || typeof a !== 'object' || Array.isArray(a)) return null;
+  const source = String((a as Record<string, unknown>).source ?? '');
+  return AVAILABILITY_SOURCES.has(source) ? { source } : null;
+}
 
 /* ─── Approval-workflow groups (route-local — engine untouched) ───
  * The 4 wizard cards on /attendance/approval-workflows each configure one
@@ -130,7 +143,7 @@ export async function PUT(request: Request) {
       autoApproveIf: l.autoApproveIf && (l.autoApproveIf as Record<string, unknown>).field ? l.autoApproveIf : null,
     }));
 
-    const cleanRules = {
+    const cleanRules: Record<string, unknown> = {
       // Submission-window / cap rules
       windowDays: Math.max(0, Number(rules.windowDays) || 0),
       monthlyCap: Math.max(0, Number(rules.monthlyCap) || 0),
@@ -170,6 +183,12 @@ export async function PUT(request: Request) {
       gatePassEarlyHours: Math.max(0, Math.min(12, Number(rules.gatePassEarlyHours) || 0)),
     };
 
+    /* BUG_043: persist the wizard's availability source inside the rules
+     * JSON. The engine reads only its own keys, so the extra field is
+     * inert to it. */
+    const availFromBody = sanitizeAvailability((rules as Record<string, unknown>).availability);
+    if (availFromBody) cleanRules.availability = availFromBody;
+
     const name = (body.name as string) || `Attendance Workflow — ${requestType}`;
     const data = {
       requestType,
@@ -203,6 +222,16 @@ export async function PUT(request: Request) {
     });
     let saved: unknown;
     if (existing) {
+      /* BUG_043: a PUT that does not carry availability (the wizard's
+       * level-delete path, older callers) keeps the previously saved
+       * source instead of silently resetting it. */
+      if (!availFromBody) {
+        try {
+          const prevRules = JSON.parse((existing as any).rules || '{}');
+          const prevAvail = sanitizeAvailability((prevRules as Record<string, unknown>)?.availability);
+          if (prevAvail) data.rules = JSON.stringify({ ...cleanRules, availability: prevAvail });
+        } catch { /* nothing to preserve */ }
+      }
       saved = await (db as any).attendanceWorkflowConfig.update({ where: { id: existing.id }, data });
     } else {
       saved = await (db as any).attendanceWorkflowConfig.create({ data });
