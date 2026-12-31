@@ -25,6 +25,7 @@ import {
   appendLevel,
   validateLevel,
   dedupeScopeOptions,
+  AW_APPROVER_ROLE_OPTIONS,
   proxyStatusFor,
   escalationRecipientLabel,
   levelActionsLabel,
@@ -281,6 +282,13 @@ test("BUG_035: every scope dropdown entry appears exactly once (by value)", () =
   // organizations: 'Select Organization' and 'All organizations' share value '' → one entry
   const orgs = dedupeScopeOptions([{ value: "", label: "Select Organization" }, { value: "", label: "All organizations" }, { value: "c1", label: "Acme" }]);
   assert.deepEqual(orgs.map((o) => o.label), ["Select Organization", "Acme"]);
+});
+
+test("BUG_036: only attendance approver roles are offered — Security (Turnstile) excluded", () => {
+  assert.ok(!AW_APPROVER_ROLE_OPTIONS.some((o) => o.value === "security"), "Security is not an approver for attendance requests");
+  for (const v of ["reporting_manager", "department_head", "hr_admin", "project_manager", "vp_director"]) {
+    assert.ok(AW_APPROVER_ROLE_OPTIONS.some((o) => o.value === v), `${v} must remain selectable`);
+  }
 });
 
 /* ─────────────────────── Proxy status ─────────────────────── */

@@ -104,6 +104,18 @@ export type AwRequestType = (typeof AW_REQUEST_TYPES)[number]["value"];
 export const AW_LEVEL_ACTIONS = ["approve", "reject", "recommend"] as const;
 export type LevelAction = (typeof AW_LEVEL_ACTIONS)[number];
 
+/** BUG_036: approver roles valid for attendance approvals (the wizard's
+ * Approver dropdown). Security (Turnstile) verifies gate/visitor passes —
+ * it is not an approver for regularisation / OD / OT / unified requests,
+ * so it must not be offered. */
+export const AW_APPROVER_ROLE_OPTIONS: { value: string; label: string }[] = [
+  { value: "reporting_manager", label: "Reporting Manager (L1)" },
+  { value: "department_head", label: "Department Head / HOD" },
+  { value: "hr_admin", label: "HR Administrator" },
+  { value: "project_manager", label: "Project Manager" },
+  { value: "vp_director", label: "VP / Director" },
+];
+
 /* ─── level draft (screens 2 + 3) ─── */
 
 export interface ApprovalLevelDraft {

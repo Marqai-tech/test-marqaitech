@@ -32,6 +32,7 @@ import RegularizationReleasePanel from '@/components/attendance/RegularizationRe
 import {
   AW_STEPS,
   AW_REQUEST_GROUPS,
+  AW_APPROVER_ROLE_OPTIONS,
   awGroupByKey,
   createDefaultApprovalDraft,
   dedupeScopeOptions,
@@ -58,14 +59,10 @@ const EMPTY_SCOPE: AwScopeOptions = {
   organizations: [{ value: '', label: 'All organizations' }],
   departments: [{ value: 'all', label: 'All departments' }],
   grades: [{ value: 'all', label: 'All grades' }],
-  approvers: [
-    { value: 'reporting_manager', label: 'Reporting Manager (L1)' },
-    { value: 'department_head', label: 'Department Head / HOD' },
-    { value: 'hr_admin', label: 'HR Administrator' },
-    { value: 'project_manager', label: 'Project Manager' },
-    { value: 'vp_director', label: 'VP / Director' },
-    { value: 'security', label: 'Security (Turnstile)' },
-  ],
+  /* BUG_036: AW_APPROVER_ROLE_OPTIONS from the tested model — Security
+   * (Turnstile) verifies gate/visitor passes and is not an approver for
+   * attendance requests, so it must not be offered in the dropdown. */
+  approvers: AW_APPROVER_ROLE_OPTIONS,
   persons: [{ value: '', label: 'Select person/role' }],
 };
 
