@@ -661,10 +661,13 @@ function AddProxyModal({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
           <Field label="Approver *" required>
-            <SelectInput value={approver} onChange={setApprover} options={[{ value: '', label: 'Select person/role' }, ...scope.persons]} />
+            {/* BUG_046: scope.persons already leads with the placeholder —
+             * dedupe so 'Select person/role' appears exactly once. */}
+            <SelectInput value={approver} onChange={setApprover} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
           </Field>
           <Field label="Proxy *" required>
-            <SelectInput value={proxy} onChange={setProxy} options={[{ value: '', label: 'Select person/role' }, ...scope.persons]} />
+            {/* BUG_046: same dedupe on the Proxy picker. */}
+            <SelectInput value={proxy} onChange={setProxy} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
           </Field>
           <Field label="Start date *" required>
             <TextInput type="date" value={startDate} onChange={setStartDate} />
