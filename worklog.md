@@ -1,4 +1,61 @@
 ---
+Task ID: SFU-FIX
+Agent: Main
+Task: Diagnose + fix MiroTalk SFU audio/video connection failures in the Meetings module
+
+Work Log:
+- DIAGNOSIS (Vercel): the production project has MIROTALK_API_KEY set but
+  MIROTALK_URL MISSING (27 env vars, none is MIROTALK_URL). With no SFU URL
+  configured, mirotalkConfigured()=false → scheduled meetings + lobby rooms
+  correctly refuse joins with 503 MEETINGS_SFU_NOT_CONFIGURED (SFU-only
+  policy, no P2P fallback), while CHAT calls silently keep using the native
+  WebRTC mesh — which is why chat "worked" without the SFU.
+- DIAGNOSIS (hosting): NO SFU server exists anywhere — sfu./video./meet./
+  mirotalk./calls.3boxeshrms.com are dead Vercel DNS CNAMEs (no TLS, no
+  deployment); the Hostinger guide targets a different repo; no VPS
+  credentials. Vercel cannot host mediasoup (UDP + long-lived process).
+- STAND-UP: ran the official mirotalksfu v3.2.15 (source, mediasoup 3.40) in
+  the sandbox on :3010 (httpolyglot TLS via self-signed cert), ANNOUNCED_IP
+  127.0.0.1 → LAN IP, API_KEY_SECRET = the deployment's MIROTALK_API_KEY,
+  HOST_USERS_FROM_DB=true → /api/meetings/verify-user callback loop.
+- ROOT-CAUSE BUGS FOUND & FIXED:
+  1) mirotalk/custom/Room.html was a snapshot of a MUCH older mirotalksfu —
+     mounted over v3.2.15 the room page renders an EMPTY body + eternal
+     spinner (new Room.js can't find its DOM). Replaced with the v3.2.15
+     Room.html + the stage-mode <link>/<script> injection (validated).
+  2) next dev rewrites do NOT proxy WebSocket upgrades — the loopback-proxy
+     join mode (MIROTALK_URL=http://localhost:3010) can never connect the
+     room socket.io (websocket-only transport). Documented; local dev must
+     use the direct-SFU topology (MIROTALK_URL=https://<LAN-IP>:3010 +
+     NODE_EXTRA_CA_CERTS), which mirrors production (iframe loads the SFU
+     origin directly, joinUrlForClient() passes the raw URL through).
+  3) deploy doc referenced a nonexistent SFU endpoint /api/v1/rooms —
+     current versions expose /api/v1/stats (+ /api/v1/meeting/:room).
+- E2E (scripts/e2e-sfu-meetings.cjs, e2e-sfu-scenarios.cjs,
+  e2e-sfu-three-peers.cjs — ALL PASS against the real mediasoup SFU):
+  * 2-person scheduled meeting: both peers connected, SFU totalUsers=2,
+    4 video elements each (mutual tiles), meeting timer running.
+  * 3-person fan-out: 1 room / 3 users, every participant receives BOTH
+    remote streams (5 video elements each).
+  * Room isolation: two concurrent meetings = 2 rooms / 1 user each.
+  * Leave + rejoin: previous room empties, rejoin lands in the same room,
+    no duplicate sessions (deterministic mtgm-<meetingId> rooms).
+  * Participant authorization: organizer/host presenter flags, invited
+    participant verified via SFU→HRMS verify-user (12× HTTP 200).
+  * API key handshake: wrong key → 403, correct key → 200 + signed JWT URL.
+  * Chat module regression: chat call create → provider=mirotalksfu +
+    signed join URL (unchanged engine path; still falls back to the native
+    mesh when the SFU is unset, per existing chat behavior).
+- DOCS: mirotalk/README.md §2 rewritten (validated local topology + WS
+  caveat), Room.html version-skew warning added; deploy/MIROTALK-SFU-
+  DEPLOYMENT.md: skew warning + /api/v1/stats fix + the missing-MIROTALK_URL
+  diagnosis note.
+- PRODUCTION: no fake MIROTALK_URL is set (a dead URL would turn every join
+  into a 502 instead of the actionable 503). Meetings go live on the SFU the
+  moment an SFU host exists: deploy per deploy/MIROTALK-SFU-DEPLOYMENT.md,
+  then set MIROTALK_URL in Vercel + redeploy.
+
+---
 Task ID: 1
 Agent: Main
 Task: Build Customized HRMS Flutter Mobile App for Android & iOS

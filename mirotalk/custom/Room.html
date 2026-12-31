@@ -39,9 +39,9 @@
         <!-- StyleSheet -->
         <link rel="stylesheet" href="../css/Root.css" />
         <link rel="stylesheet" href="../css/Room.css" />
-        <link rel="stylesheet" href="../css/VideoGrid.css" />
         <link rel="stylesheet" href="../css/stage-mode.css" />
         <script defer src="../js/stage-mode.js"></script>
+        <link rel="stylesheet" href="../css/VideoGrid.css" />
         <link rel="stylesheet" href="../css/GroupChat.css" />
         <link rel="stylesheet" href="../css/Polls.css" />
         <link rel="stylesheet" href="../css/Quiz.css" />
@@ -49,6 +49,7 @@
         <link rel="stylesheet" href="../css/Translate.css" />
         <link rel="stylesheet" href="../css/Swal.css" />
         <link rel="stylesheet" href="../css/VideoEffects.css" />
+        <link rel="stylesheet" href="../css/Light.css" />
 
         <!-- https://cdnjs.com/libraries/font-awesome -->
 
@@ -143,9 +144,11 @@
         <script defer src="../sfu/MediasoupClient.js"></script>
         <script defer src="../js/RtcStatsMonitor.js"></script>
         <script defer src="../js/LocalStorage.js"></script>
+        <script defer src="../js/GuestPermissions.js"></script>
         <script defer src="../js/Rules.js"></script>
         <script defer src="../js/Helpers.js"></script>
         <script defer src="../js/Sounds.js"></script>
+        <script defer src="../js/SoundEvents.js"></script>
         <script defer src="../js/SpeechRec.js"></script>
         <script defer src="../js/WhisperTranscription.js"></script>
         <script defer src="../js/Transcription.js"></script>
@@ -190,6 +193,11 @@
         <script defer src="../js/CalendarInvite.js"></script>
         <script defer src="../js/NetworkStats.js"></script>
         <script defer src="../js/GifSearch.js"></script>
+        <script defer src="../js/ChatHistory.js"></script>
+        <script defer src="../js/WaitingMessages.js"></script>
+        <script defer src="../js/ConfirmPopover.js"></script>
+        <script defer src="../js/ChatOnVideo.js"></script>
+        <script defer src="../js/TileControls.js"></script>
         <script defer src="../js/Quiz.js"></script>
         <script defer src="../js/RoomClient.js"></script>
         <script defer src="../js/SipPhone.js"></script>
@@ -213,11 +221,8 @@
                     <i id="disconnectBannerIcon" class="fa-solid fa-plug"></i>
                 </span>
                 <div class="disconnect-banner__copy">
-                    <span id="disconnectBannerTitle" class="disconnect-banner__title">Updating MiroTalk</span>
-                    <span id="disconnectBannerMessage" class="disconnect-banner__message"
-                        >MiroTalk is updating. You may be disconnected briefly while the server restarts. Please
-                        reconnect in a moment.</span
-                    >
+                    <span id="disconnectBannerTitle" class="disconnect-banner__title"></span>
+                    <span id="disconnectBannerMessage" class="disconnect-banner__message"></span>
                     <div id="disconnectBannerStatus" class="disconnect-banner__status">
                         <span id="disconnectBannerMeta" class="disconnect-banner__meta"
                             >Reconnecting automatically</span
@@ -241,10 +246,7 @@
                 <img class="spinner-logo" src="../images/logo.svg" alt="" />
             </div>
             <h1 id="loadingTitle">Loading</h1>
-            <p id="loadingMessage" class="loading-message">
-                Please allow the camera or microphone<br />
-                access to use this app.
-            </p>
+            <p id="loadingMessage" class="loading-message hidden">Please allow access to your camera and microphone</p>
         </div>
 
         <section>
@@ -280,7 +282,6 @@
                         class="fas fa-rotate"
                         aria-label="Refresh audio/video devices"
                     ></button>
-                    <button id="initAudioVideoButton" class="fas fa-eye" aria-label="Toggle the audio & video"></button>
                     <button id="initAudioButton" class="fas fa-microphone" aria-label="Toggle the audio"></button>
                     <button id="initVideoButton" class="fas fa-video" aria-label="Toggle the video"></button>
                     <button
@@ -310,11 +311,6 @@
                         class="fas fa-stop-circle orange hidden"
                         aria-label="Toggle screen sharing"
                     ></button>
-                    <button
-                        id="initUsernameEmojiButton"
-                        class="fas fa-smile"
-                        aria-label="Toggle username emoji"
-                    ></button>
                     <button id="initExitButton" class="fas fa-sign-out-alt red" aria-label="Leave meeting"></button>
                     <select
                         id="initVideoSelect"
@@ -338,6 +334,13 @@
                         aria-label="Visual effects"
                     ></div>
                 </div>
+                <!-- Moved inside the username input when the dialog opens -->
+                <button
+                    id="initUsernameEmojiButton"
+                    class="fas fa-smile"
+                    type="button"
+                    aria-label="Toggle username emoji"
+                ></button>
             </div>
             <div id="usernameEmoji" class="usernameEmoji fadein center hidden"></div>
             <div id="initImageUrlModal" class="imageUrlModal">
@@ -397,7 +400,19 @@
                 <canvas id="qrRoom" role="img" aria-label="QR code for the meeting link"></canvas>
                 <figcaption>Scan with your phone to join</figcaption>
             </figure>
-            <div class="share-card-actions">
+            <div id="shareCardPassword" class="share-card-password" hidden>
+                <span>This room has a password. Send it separately.</span>
+                <button
+                    id="shareCardCopyPassword"
+                    class="share-card-icon-btn"
+                    type="button"
+                    aria-label="Copy password"
+                    title="Copy password"
+                >
+                    <i class="fas fa-key" aria-hidden="true"></i>
+                </button>
+            </div>
+            <div id="shareCardActions" class="share-card-actions">
                 <button id="shareCardEmailInvite" class="share-card-action" type="button">
                     <i class="fas fa-calendar-days" aria-hidden="true"></i>
                     <span>Add to calendar &amp; send invitation</span>
@@ -513,11 +528,10 @@
                         <button id="raiseHandRoomReactionsBtn" class="hidden" type="button" aria-pressed="false">
                             <i class="fas fa-face-smile" aria-hidden="true"></i> Room Reactions
                         </button>
-                        <div id="raiseHandGestureRow" class="device-menu-toggle-row hidden">
-                            <label class="title" for="raiseHandGestureSwitch">
-                                <i class="fas fa-hand-paper" aria-hidden="true"></i>Raise hand by gesture
-                            </label>
-                            <div class="form-check form-switch form-switch-md title">
+                        <div id="raiseHandGestureRow" class="menu-switch-row hidden">
+                            <i class="fas fa-hand-paper" aria-hidden="true"></i>
+                            <label for="raiseHandGestureSwitch">Hand raise gesture</label>
+                            <div class="form-check form-switch form-switch-md">
                                 <input
                                     id="raiseHandGestureSwitch"
                                     class="form-check-input gesture-hand-raise-switch"
@@ -754,7 +768,7 @@
                     <button id="exitLeaveBtn" type="button">
                         <i class="fas fa-sign-out-alt" aria-hidden="true"></i> Leave room
                     </button>
-                    <button id="exitLeaveAllBtn" class="hidden" type="button">
+                    <button id="exitLeaveAllBtn" class="menu-danger hidden" type="button">
                         <i class="fas fa-power-off" aria-hidden="true"></i> End room for all
                     </button>
                 </div>
@@ -774,6 +788,7 @@
                     aria-controls="mySettingsNav"
                     aria-expanded="false"
                 ></button>
+                <h2 id="mySettingsTitle">Settings</h2>
                 <button id="mySettingsCloseBtn" class="fas fa-times"></button>
             </header>
             <main class="mySettingsMain">
@@ -845,6 +860,9 @@
                     <button id="tabProfileBtn" class="fas fa-user tablinks">
                         <p class="tabButtonText">Profile</p>
                     </button>
+                    <button id="tabSoundsBtn" class="fas fa-music tablinks">
+                        <p class="tabButtonText">Sounds</p>
+                    </button>
                     <button id="tabShortcutsBtn" class="fas fa-keyboard tablinks">
                         <p class="tabButtonText">Shortcuts</p>
                     </button>
@@ -902,20 +920,20 @@
                                         <p>Active rooms</p>
                                     </button>
                                     <button id="joinLockButton" class="hidden btn-custom room-action-card">
-                                        <i class="fas fa-door-closed orange"></i>
-                                        <p class="orange">Lock room</p>
+                                        <i class="fas fa-door-closed"></i>
+                                        <p>Lock room</p>
                                     </button>
                                     <button id="joinUnlockButton" class="hidden btn-custom room-action-card">
-                                        <i class="fas fa-door-open red"></i>
-                                        <p class="red">Unlock room</p>
+                                        <i class="fas fa-door-open state-on"></i>
+                                        <p class="state-on">Unlock room</p>
                                     </button>
                                     <button id="lockRoomButton" class="hidden btn-custom room-action-card">
-                                        <i class="fas fa-lock-open orange"></i>
-                                        <p class="orange">Set room password</p>
+                                        <i class="fas fa-lock-open"></i>
+                                        <p>Set room password</p>
                                     </button>
                                     <button id="unlockRoomButton" class="hidden btn-custom room-action-card">
-                                        <i class="fas fa-lock red"></i>
-                                        <p class="red">Remove room password</p>
+                                        <i class="fas fa-lock state-on"></i>
+                                        <p class="state-on">Remove room password</p>
                                     </button>
                                     <button id="fileShareButton" class="hidden btn-custom room-action-card">
                                         <i class="fas fa-folder-open"></i>
@@ -1018,27 +1036,6 @@
                                             </div>
                                         </td>
                                     </tr>
-                                    <tr id="soundsButton">
-                                        <td>
-                                            <div class="title">
-                                                <i class="fas fa-music"></i>
-                                                <span class="settings-option-copy">
-                                                    <strong>Meeting sounds</strong>
-                                                    <small>Play audio alerts for room events</small>
-                                                </span>
-                                            </div>
-                                        </td>
-                                        <td>
-                                            <div class="form-check form-switch form-switch-md">
-                                                <input
-                                                    id="switchSounds"
-                                                    class="form-check-input"
-                                                    type="checkbox"
-                                                    checked
-                                                />
-                                            </div>
-                                        </td>
-                                    </tr>
                                     <tr id="shareOnJoinButton">
                                         <td>
                                             <div class="title">
@@ -1106,8 +1103,10 @@
                                             <div class="title">
                                                 <i class="fas fa-table-cells"></i>
                                                 <span class="settings-option-copy">
-                                                    <strong>Keep video buttons visible</strong>
-                                                    <small>Always show video buttons, not only on hover</small>
+                                                    <strong>Always show video controls</strong>
+                                                    <small
+                                                        >Keep controls visible on each video, not only on hover</small
+                                                    >
                                                 </span>
                                             </div>
                                         </td>
@@ -1247,14 +1246,14 @@
                             <div class="settings-field">
                                 <div class="title">
                                     <i class="fa-solid fa-camera"></i>
-                                    <p>Camera FPS:</p>
+                                    <p>Camera frame rate:</p>
                                 </div>
                                 <select id="videoFps" class="form-select text-light bg-dark">
                                     <option value="max">Maximum</option>
-                                    <option value="60">60 fps</option>
-                                    <option value="30">30 fps</option>
-                                    <option value="15">15 fps</option>
-                                    <option value="5">5 fps</option>
+                                    <option value="60">60</option>
+                                    <option value="30">30</option>
+                                    <option value="15">15</option>
+                                    <option value="5">5</option>
                                 </select>
                             </div>
                             <div id="gestureHandRaiseDiv" class="settings-field">
@@ -1264,10 +1263,10 @@
                                             <div class="title">
                                                 <i class="fas fa-hand-paper"></i>
                                                 <span class="settings-option-copy">
-                                                    <strong>Raise hand by gesture</strong>
+                                                    <strong>Hand raise gesture</strong>
                                                     <small
-                                                        >Hold up your open palm for 2 seconds to raise or lower your
-                                                        hand.</small
+                                                        >Hold up an open palm for 2 seconds to raise or lower your
+                                                        hand</small
                                                     >
                                                 </span>
                                             </div>
@@ -1309,14 +1308,14 @@
                             <div id="ScreenFpsDiv" class="settings-field">
                                 <div class="title">
                                     <i class="fa-solid fa-desktop"></i>
-                                    <p>Screen FPS:</p>
+                                    <p>Screen frame rate:</p>
                                 </div>
                                 <select id="screenFps" class="form-select text-light bg-dark">
                                     <option value="max">Maximum</option>
-                                    <option value="60">60 fps</option>
-                                    <option value="30">30 fps</option>
-                                    <option value="15">15 fps</option>
-                                    <option value="5">5 fps</option>
+                                    <option value="60">60</option>
+                                    <option value="30">30</option>
+                                    <option value="15">15</option>
+                                    <option value="5">5</option>
                                 </select>
                             </div>
                             <div id="ScreenOptimizationDiv" class="settings-field hidden">
@@ -1545,7 +1544,333 @@
                     <div id="tabModerator" class="tabcontent">
                         <div class="settings-section-intro">
                             <h3>Participant permissions</h3>
-                            <p>Set how everyone enters and what participants can do in this room.</p>
+                            <p>
+                                Set how participants join and what they can do. Your choices are remembered for your
+                                next meetings.
+                            </p>
+                        </div>
+                        <div class="settings-card settings-card-rows">
+                            <h4 class="settings-card-title">
+                                <i class="fas fa-user-lock"></i>
+                                <span>What guests can use</span>
+                            </h4>
+                            <div class="settings-field">
+                                <table class="settingsTable">
+                                    <tr id="guestPresetRow">
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-wand-magic-sparkles"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Preset</strong>
+                                                    <small data-guest-preset="open">Guests can use everything</small>
+                                                    <small data-guest-preset="webinar" class="hidden"
+                                                        >Guests watch, chat, answer polls and raise their hand.
+                                                        Microphones and cameras already on are not turned off</small
+                                                    >
+                                                    <small data-guest-preset="private" class="hidden"
+                                                        >Guests can't save, record, transcribe, take snapshots or share
+                                                        files</small
+                                                    >
+                                                    <small data-guest-preset="custom" class="hidden"
+                                                        >Your own choices. A preset replaces all the restrictions</small
+                                                    >
+                                                    <small id="guestPresetLockedHint" class="hidden"
+                                                        >Options locked by your administrator stay as they are</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <select
+                                                id="guestPresetSelect"
+                                                class="form-select text-light bg-dark ai-access-select"
+                                                aria-label="Preset"
+                                            >
+                                                <option value="open">Open</option>
+                                                <option value="webinar">Webinar</option>
+                                                <option value="private">Private</option>
+                                                <option value="custom" disabled>Custom</option>
+                                            </select>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-display"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Screen sharing</strong>
+                                                    <small
+                                                        >Turning it off also stops the screens guests are sharing</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestScreen"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="screen_cant_share"
+                                                    aria-label="Screen sharing"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-comments"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Chat</strong>
+                                                    <small
+                                                        >When off, only presenters write and read messages. AI
+                                                        assistants are included</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestChat"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="chat_cant_use"
+                                                    aria-label="Chat"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-folder-open"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>File sharing</strong>
+                                                    <small>When off, guests can still receive files</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestFiles"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="files_cant_share"
+                                                    aria-label="File sharing"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-circle-play"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Media sharing</strong>
+                                                    <small
+                                                        >Videos and audio shared by link. What is already playing is not
+                                                        stopped</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestMedia"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="media_cant_sharing"
+                                                    aria-label="Media sharing"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-square-poll-horizontal"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Polls and quizzes</strong>
+                                                    <small>When off, guests don't see them and can't answer</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestPolls"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="polls_cant_use"
+                                                    aria-label="Polls and quizzes"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-chalkboard-teacher"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Whiteboard</strong>
+                                                    <small
+                                                        >When off, guests can watch the whiteboard but not draw on
+                                                        it</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestWhiteboard"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="whiteboard_cant_use"
+                                                    aria-label="Whiteboard"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-pen-to-square"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Editor</strong>
+                                                    <small>When off, guests only read what presenters write</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestEditor"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="editor_cant_use"
+                                                    aria-label="Editor"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-camera-retro"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Snapshots</strong>
+                                                    <small
+                                                        >Hides the button. Screenshots taken with the device can't be
+                                                        blocked</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestSnapshot"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="snapshot_cant_take"
+                                                    aria-label="Snapshots"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-face-smile"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Reactions</strong>
+                                                    <small
+                                                        >When off, guests can't send emoji and GIFs to the room</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestReactions"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="reactions_cant_send"
+                                                    aria-label="Reactions"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-hand-paper"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Raise hand</strong>
+                                                    <small>When off, the hands guests raised are lowered</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestHand"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="hand_cant_raise"
+                                                    aria-label="Raise hand"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-closed-captioning"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Transcription</strong>
+                                                    <small
+                                                        >When off, guests can't transcribe or read the
+                                                        transcripts</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchGuestTranscription"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    data-guest-rule="transcription_cant_use"
+                                                    aria-label="Transcription"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                </table>
+                                <p class="recording-field-hint">
+                                    Guests are all the participants who are not presenters. What you turn off disappears
+                                    from their screen.
+                                </p>
+                            </div>
                         </div>
                         <div class="settings-card settings-card-rows">
                             <h4 class="settings-card-title">
@@ -1558,7 +1883,13 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-street-view gold"></i>
-                                                <p>Everyone Follows Me</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Everyone follows me</strong>
+                                                    <small
+                                                        >For this meeting, the video you pin or focus is also pinned or
+                                                        focused for participants</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1575,7 +1906,13 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-circle-user"></i>
-                                                <p>Start in Privacy Mode</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Start in privacy mode</strong>
+                                                    <small
+                                                        >Participants join with their camera shown in a circle, but can
+                                                        change it</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1593,7 +1930,13 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-microphone-slash"></i>
-                                                <p>Everyone starts muted</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Join muted</strong>
+                                                    <small
+                                                        >Participants join with the microphone off, but can turn it
+                                                        on</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1610,7 +1953,13 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-video-slash"></i>
-                                                <p>Everyone starts hidden</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Join with camera off</strong>
+                                                    <small
+                                                        >Participants join with the camera off, but can turn it
+                                                        on</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1628,7 +1977,13 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-ear-listen"></i>
-                                                <p>Everyone starts without noise suppression</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Join without noise suppression</strong>
+                                                    <small
+                                                        >Participants join with noise suppression off, but can turn it
+                                                        on</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1655,7 +2010,13 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-microphone red"></i>
-                                                <p>Restrict Self-Unmute</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Block unmuting</strong>
+                                                    <small
+                                                        >Participants join with the microphone off and can't turn it on.
+                                                        Microphones that are already on are not affected</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1673,7 +2034,13 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-video red"></i>
-                                                <p>Restrict Self-Unhide</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Block turning on the camera</strong>
+                                                    <small
+                                                        >Participants join with the camera off and can't turn it on.
+                                                        Cameras that are already on are not affected</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1687,29 +2054,14 @@
                                             </div>
                                         </td>
                                     </tr>
-                                    <tr id="everyoneCantShareScreenBtn">
-                                        <td>
-                                            <div class="title">
-                                                <i class="fas fa-display red"></i>
-                                                <p>Disable Screen Sharing</p>
-                                            </div>
-                                        </td>
-                                        <td>
-                                            <div class="form-check form-switch form-switch-md">
-                                                <input
-                                                    id="switchEveryoneCantShareScreen"
-                                                    class="form-check-input"
-                                                    type="checkbox"
-                                                    checked
-                                                />
-                                            </div>
-                                        </td>
-                                    </tr>
                                     <tr id="everyoneCantDrawScreenAnnotationsBtn">
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-pen-ruler red"></i>
-                                                <p>Presenter-only Screen Annotations</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Presenter-only screen annotations</strong>
+                                                    <small>Participants can't draw on shared screens</small>
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1736,7 +2088,12 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fa-solid fa-comments red"></i>
-                                                <p>Disable Public Chat</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Block public chat</strong>
+                                                    <small
+                                                        >Nobody can write in the public chat, presenters included</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1754,7 +2111,10 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fa-solid fa-comments red"></i>
-                                                <p>Disable Private Chat</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Block private chat</strong>
+                                                    <small>Nobody can send private messages, presenters included</small>
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1768,40 +2128,74 @@
                                             </div>
                                         </td>
                                     </tr>
-                                    <tr id="everyoneCantChatGPTBtn">
+                                    <tr id="everyoneCantSaveChatBtn">
                                         <td>
                                             <div class="title">
-                                                <i class="fa-solid fa-robot red"></i>
-                                                <p>Disable ChatGPT</p>
+                                                <i class="fas fa-save red"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Presenter-only chat saving</strong>
+                                                    <small>Only presenters can save the chat messages</small>
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
                                             <div class="form-check form-switch form-switch-md">
                                                 <input
-                                                    id="switchEveryoneCantChatChatGPT"
+                                                    id="switchEveryoneCantSaveChat"
                                                     class="form-check-input"
                                                     type="checkbox"
-                                                    checked
                                                 />
                                             </div>
                                         </td>
                                     </tr>
-                                    <tr id="everyoneCantChatDeepSeek">
+                                    <tr id="chatGPTAccessRow">
                                         <td>
                                             <div class="title">
-                                                <i class="fa-solid fa-robot red"></i>
-                                                <p>Disable DeepSeek</p>
+                                                <i class="fa-solid fa-robot"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Who can use ChatGPT</strong>
+                                                    <small id="chatGPTAccessHint"
+                                                        >Choose who can use it in this room</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
-                                            <div class="form-check form-switch form-switch-md">
-                                                <input
-                                                    id="switchEveryoneCantChatDeepSeek"
-                                                    class="form-check-input"
-                                                    type="checkbox"
-                                                    checked
-                                                />
+                                            <select
+                                                id="chatGPTAccessSelect"
+                                                class="form-select text-light bg-dark ai-access-select"
+                                                aria-label="Who can use ChatGPT"
+                                            >
+                                                <option value="everyone">Everyone</option>
+                                                <option value="presenters">Presenters</option>
+                                                <option value="selected">Selected people</option>
+                                                <option value="nobody">Nobody</option>
+                                            </select>
+                                        </td>
+                                    </tr>
+                                    <tr id="deepSeekAccessRow">
+                                        <td>
+                                            <div class="title">
+                                                <i class="fa-solid fa-robot"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Who can use DeepSeek</strong>
+                                                    <small id="deepSeekAccessHint"
+                                                        >Choose who can use it in this room</small
+                                                    >
+                                                </span>
                                             </div>
+                                        </td>
+                                        <td>
+                                            <select
+                                                id="deepSeekAccessSelect"
+                                                class="form-select text-light bg-dark ai-access-select"
+                                                aria-label="Who can use DeepSeek"
+                                            >
+                                                <option value="everyone">Everyone</option>
+                                                <option value="presenters">Presenters</option>
+                                                <option value="selected">Selected people</option>
+                                                <option value="nobody">Nobody</option>
+                                            </select>
                                         </td>
                                     </tr>
                                 </table>
@@ -1814,29 +2208,17 @@
                             </h4>
                             <div class="settings-field">
                                 <table class="settingsTable">
-                                    <tr id="everyoneCantMediaSharingBtn">
-                                        <td>
-                                            <div class="title">
-                                                <i class="fab fa-youtube red"></i>
-                                                <p>Disable Media Sharing</p>
-                                            </div>
-                                        </td>
-                                        <td>
-                                            <div class="form-check form-switch form-switch-md">
-                                                <input
-                                                    id="switchEveryoneCantMediaSharing"
-                                                    class="form-check-input"
-                                                    type="checkbox"
-                                                    checked
-                                                />
-                                            </div>
-                                        </td>
-                                    </tr>
                                     <tr id="everyoneCantMediaControlBtn">
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-circle-play red"></i>
-                                                <p>Presenter-only Media Controls</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Presenter-only media controls</strong>
+                                                    <small
+                                                        >Only presenters and the person who shared the media can control
+                                                        or close it</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1853,7 +2235,13 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-chart-bar red"></i>
-                                                <p>Presenter-only Polls</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Presenter-only polls and quizzes</strong>
+                                                    <small
+                                                        >Only presenters can create them, participants can still
+                                                        answer</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1867,11 +2255,59 @@
                                             </div>
                                         </td>
                                     </tr>
+                                    <tr id="everyoneCantSaveEditorBtn">
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-pen-to-square red"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Presenter-only editor saving</strong>
+                                                    <small
+                                                        >Only presenters can save or copy the text of the shared
+                                                        editor</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchEveryoneCantSaveEditor"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr id="everyoneCantSaveWhiteboardBtn">
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-chalkboard-teacher red"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Presenter-only whiteboard saving</strong>
+                                                    <small>Only presenters can save the whiteboard as an image</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchEveryoneCantSaveWhiteboard"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
                                     <tr id="disconnectAllOnLeave">
                                         <td>
                                             <div class="title">
                                                 <i class="fas fa-users-slash red"></i>
-                                                <p>Disconnect all on Exit</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Disconnect all on exit</strong>
+                                                    <small
+                                                        >When you leave, everyone else is removed from the room</small
+                                                    >
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -1892,7 +2328,7 @@
                     <div id="tabRecording" class="tabcontent">
                         <div class="settings-section-intro">
                             <h3>Recording</h3>
-                            <p>Control who can record and where meeting recordings are saved.</p>
+                            <p>Control who can record and choose a recording source.</p>
                         </div>
                         <div class="settings-card">
                             <h4 class="settings-card-title">
@@ -1902,7 +2338,7 @@
                             <div id="recordingTypeField" class="settings-field recording-type-field">
                                 <div class="title">
                                     <i class="fa-solid fa-film"></i>
-                                    <p>Recording type</p>
+                                    <p>Capture options</p>
                                 </div>
                                 <select id="recordingTypeSelect" class="form-select text-light bg-dark">
                                     <option value="camera">Camera</option>
@@ -1925,7 +2361,9 @@
                                         <td>
                                             <div class="title">
                                                 <i class="fa-solid fa-user-shield"></i>
-                                                <p>Only presenter can record</p>
+                                                <span class="settings-option-copy">
+                                                    <strong>Only the presenter can record</strong>
+                                                </span>
                                             </div>
                                         </td>
                                         <td>
@@ -3035,6 +3473,269 @@
                         </div>
                     </div>
 
+                    <div id="tabSounds" class="tabcontent">
+                        <div class="settings-section-intro">
+                            <h3>Meeting sounds</h3>
+                            <p>Choose which events play a sound for you.</p>
+                        </div>
+                        <div class="settings-card">
+                            <div class="settings-field">
+                                <table class="settingsTable">
+                                    <tr id="soundsButton">
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-music"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Meeting sounds</strong>
+                                                    <small>Play audio alerts for room events</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSounds"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                </table>
+                            </div>
+                        </div>
+                        <div class="settings-card">
+                            <h4 class="settings-card-title">
+                                <i class="fas fa-bell"></i>
+                                <span>Events</span>
+                            </h4>
+                            <p id="soundEventsLockedHint" class="sound-events-hint hidden">
+                                These sounds are managed by the administrator.
+                            </p>
+                            <p id="soundEventsBroadcastHint" class="sound-events-hint hidden">
+                                In broadcast mode, the most frequent events are silent by default.
+                            </p>
+                            <div class="settings-field">
+                                <table class="settingsTable">
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-comments"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Public chat</strong>
+                                                    <small>Messages sent to everyone</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSoundChatPublic"
+                                                    data-sound-event="chatPublic"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    aria-label="Public chat"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-envelope"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Private messages</strong>
+                                                    <small>Messages sent only to you</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSoundChatPrivate"
+                                                    data-sound-event="chatPrivate"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    aria-label="Private messages"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-file-arrow-down"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Files received</strong>
+                                                    <small>Someone shared a file with you</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSoundFileReceived"
+                                                    data-sound-event="fileReceived"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    aria-label="Files received"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-users"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>People joining or leaving</strong>
+                                                    <small>Also when they start or stop their camera or screen</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSoundParticipants"
+                                                    data-sound-event="participants"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    aria-label="People joining or leaving"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-hand"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Raised hands</strong>
+                                                    <small>Someone would like to speak</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSoundRaiseHand"
+                                                    data-sound-event="raiseHand"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    aria-label="Raised hands"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-face-smile"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Room Reactions</strong>
+                                                    <small>Emojis sent by anyone in the room</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSoundReactions"
+                                                    data-sound-event="reactions"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    aria-label="Room Reactions"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-shield-halved"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Waiting room</strong>
+                                                    <small>Someone is waiting to be admitted</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSoundLobby"
+                                                    data-sound-event="lobby"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    aria-label="Waiting room"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-record-vinyl"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Recording</strong>
+                                                    <small>A recording starts or stops</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSoundRecording"
+                                                    data-sound-event="recording"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    aria-label="Recording"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fas fa-hand-pointer"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Interface sounds</strong>
+                                                    <small>Clicks, panels, downloads and your own devices</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <div class="form-check form-switch form-switch-md">
+                                                <input
+                                                    id="switchSoundInterface"
+                                                    data-sound-event="interface"
+                                                    class="form-check-input"
+                                                    type="checkbox"
+                                                    aria-label="Interface sounds"
+                                                    checked
+                                                />
+                                            </div>
+                                        </td>
+                                    </tr>
+                                </table>
+                            </div>
+                            <p class="sound-events-hint">Important alerts always play while meeting sounds are on.</p>
+                        </div>
+                        <div class="buttons-container">
+                            <button id="soundEventsResetBtn" class="btn-custom hidden">
+                                <i class="fas fa-rotate-left"></i> Reset to default
+                            </button>
+                        </div>
+                    </div>
+
                     <div id="tabShortcuts" class="tabcontent">
                         <div class="settings-section-intro">
                             <h3>Keyboard shortcuts</h3>
@@ -3255,83 +3956,95 @@
                             <h3>Network monitor</h3>
                             <p>Track live transport stats from your current session.</p>
                         </div>
-                        <table class="settingsTable">
-                            <tr>
-                                <td>
-                                    <div class="title">
-                                        <i class="fa-solid fa-signal"></i>
-                                        <span class="settings-option-copy">
-                                            <strong>Network quality</strong>
-                                            <small>Estimated quality from packet loss, jitter, and latency</small>
-                                        </span>
-                                    </div>
-                                </td>
-                                <td>
-                                    <span id="networkQualityBadge" class="network-quality-badge">Checking...</span>
-                                </td>
-                            </tr>
-                            <tr>
-                                <td>
-                                    <div class="title">
-                                        <i class="fa-solid fa-upload"></i>
-                                        <span class="settings-option-copy">
-                                            <strong>Sent</strong>
-                                            <small>Upload bitrate from your connection</small>
-                                        </span>
-                                    </div>
-                                </td>
-                                <td><p id="networkSentValue">0 b</p></td>
-                            </tr>
-                            <tr>
-                                <td>
-                                    <div class="title">
-                                        <i class="fa-solid fa-download"></i>
-                                        <span class="settings-option-copy">
-                                            <strong>Received</strong>
-                                            <small>Download bitrate from remote peers</small>
-                                        </span>
-                                    </div>
-                                </td>
-                                <td><p id="networkReceivedValue">0 b</p></td>
-                            </tr>
-                            <tr>
-                                <td>
-                                    <div class="title">
-                                        <i class="fa-solid fa-circle-exclamation"></i>
-                                        <span class="settings-option-copy">
-                                            <strong>Packet lost</strong>
-                                            <small>Estimated packet loss rate for incoming media</small>
-                                        </span>
-                                    </div>
-                                </td>
-                                <td><p id="networkPacketLossValue">0.00%</p></td>
-                            </tr>
-                            <tr>
-                                <td>
-                                    <div class="title">
-                                        <i class="fa-solid fa-wave-square"></i>
-                                        <span class="settings-option-copy">
-                                            <strong>Jitter</strong>
-                                            <small>Variation in packet arrival timing</small>
-                                        </span>
-                                    </div>
-                                </td>
-                                <td><p id="networkJitterValue">0.00 ms</p></td>
-                            </tr>
-                            <tr>
-                                <td>
-                                    <div class="title">
-                                        <i class="fa-solid fa-rotate"></i>
-                                        <span class="settings-option-copy">
-                                            <strong>RTT</strong>
-                                            <small>Round-trip latency to the network path</small>
-                                        </span>
-                                    </div>
-                                </td>
-                                <td><p id="networkRttValue">0.00 ms</p></td>
-                            </tr>
-                        </table>
-                        <div class="network-graph-panel">
+                        <div class="settings-card">
+                            <h4 class="settings-card-title">
+                                <i class="fa-solid fa-network-wired"></i>
+                                <span>Network</span>
+                            </h4>
+                            <div class="settings-field">
+                                <table class="settingsTable">
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fa-solid fa-signal"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Network quality</strong>
+                                                    <small
+                                                        >Estimated quality from packet loss, jitter, and latency</small
+                                                    >
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td>
+                                            <span id="networkQualityBadge" class="network-quality-badge"
+                                                >Checking...</span
+                                            >
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fa-solid fa-upload"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Sent</strong>
+                                                    <small>Upload bitrate from your connection</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td><p id="networkSentValue">0 b</p></td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fa-solid fa-download"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Received</strong>
+                                                    <small>Download bitrate from remote peers</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td><p id="networkReceivedValue">0 b</p></td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fa-solid fa-circle-exclamation"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Packet lost</strong>
+                                                    <small>Estimated packet loss rate for incoming media</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td><p id="networkPacketLossValue">0.00%</p></td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fa-solid fa-wave-square"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>Jitter</strong>
+                                                    <small>Variation in packet arrival timing</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td><p id="networkJitterValue">0.00 ms</p></td>
+                                    </tr>
+                                    <tr>
+                                        <td>
+                                            <div class="title">
+                                                <i class="fa-solid fa-rotate"></i>
+                                                <span class="settings-option-copy">
+                                                    <strong>RTT</strong>
+                                                    <small>Round-trip latency to the network path</small>
+                                                </span>
+                                            </div>
+                                        </td>
+                                        <td><p id="networkRttValue">0.00 ms</p></td>
+                                    </tr>
+                                </table>
+                            </div>
+                        </div>
+                        <div class="settings-card">
                             <div class="network-graph-header">
                                 <strong>Live bitrate graph</strong>
                                 <small>Last 60 seconds</small>
@@ -3352,7 +4065,7 @@
                                 </span>
                             </div>
                         </div>
-                        <div class="network-graph-panel">
+                        <div class="settings-card">
                             <div class="network-graph-header">
                                 <strong>Live latency graph</strong>
                                 <small>Last 60 seconds</small>
@@ -3457,7 +4170,7 @@
                             <div class="settings-field">
                                 <div class="title">
                                     <i class="fa-solid fa-film"></i>
-                                    <p>Video Object fit:</p>
+                                    <p>Video scaling:</p>
                                 </div>
                                 <select id="BtnVideoObjectFit" class="form-select text-light bg-dark">
                                     <option value="fill">Stretch to fill</option>
@@ -3522,6 +4235,7 @@
                                     <option value="orange">Orange</option>
                                     <option value="pink">Pink</option>
                                     <option value="yellow">Yellow</option>
+                                    <option value="light">Light</option>
                                 </select>
                                 <div id="themeCardsGrid" class="theme-cards-grid">
                                     <div class="theme-card" data-theme="default" data-index="0">
@@ -3531,6 +4245,10 @@
                                     <div class="theme-card" data-theme="dark" data-index="1">
                                         <i class="fa-solid fa-moon"></i>
                                         <span>Dark</span>
+                                    </div>
+                                    <div class="theme-card" data-theme="light" data-index="10">
+                                        <i class="fa-solid fa-circle-half-stroke"></i>
+                                        <span>Light</span>
                                     </div>
                                     <div class="theme-card" data-theme="grey" data-index="2">
                                         <i class="fa-solid fa-cloud"></i>
@@ -3677,11 +4395,15 @@
                             <h3>Language</h3>
                             <p>Choose the language used by the meeting interface.</p>
                         </div>
-                        <div class="title">
-                            <i class="fa-solid fa-language"></i>
-                            <p>Language:</p>
+                        <div class="settings-card">
+                            <div class="settings-field">
+                                <div class="title">
+                                    <i class="fa-solid fa-language"></i>
+                                    <p>Language:</p>
+                                </div>
+                                <div id="google_translate_element"></div>
+                            </div>
                         </div>
-                        <div id="google_translate_element"></div>
                     </div>
                 </div>
             </main>
@@ -3877,8 +4599,9 @@
                             <i class="fas fa-ellipsis-vertical"></i>
                         </button>
                         <div class="dropdown-menu text-start" aria-labelledby="whiteboardDropDownMenu">
-                            <label id="whiteboardParticipantNamesControl" class="whiteboard-menu-switch hidden">
-                                <span><i class="fas fa-user-tag"></i> Participant names</span>
+                            <div id="whiteboardParticipantNamesControl" class="menu-switch-row hidden">
+                                <i class="fas fa-user-tag"></i>
+                                <label for="whiteboardParticipantNamesSwitch">Participant names</label>
                                 <span class="form-check form-switch form-switch-md">
                                     <input
                                         id="whiteboardParticipantNamesSwitch"
@@ -3888,7 +4611,7 @@
                                         aria-label="Show participant names on the whiteboard"
                                     />
                                 </span>
-                            </label>
+                            </div>
                             <button class="whiteboard-narrow-action" data-panel-action-target="whiteboardGhostButton">
                                 <i class="fas fa-circle-half-stroke"></i> Toggle background
                             </button>
@@ -3921,7 +4644,7 @@
                                     width="1em"
                                     height="1em"
                                     viewBox="0 0 24 24"
-                                    fill="#FFFFFF"
+                                    fill="currentColor"
                                 >
                                     <path d="M12 5.887l8.468 14.113h-16.936l8.468-14.113zm0-3.887l-12 20h24l-12-20z" />
                                 </svg>
@@ -3934,7 +4657,9 @@
                                 <i class="fas fa-object-ungroup"></i> Ungroup selection
                             </button>
                             <button id="whiteboardSaveBtn"><i class="fas fa-save"></i> Save</button>
-                            <button id="whiteboardCleanBtn"><i class="fas fa-trash"></i> Clear</button>
+                            <button id="whiteboardCleanBtn" class="menu-danger">
+                                <i class="fas fa-trash"></i> Clear
+                            </button>
                             <button id="whiteboardShortcutsBtn"><i class="fas fa-keyboard"></i> Shortcuts</button>
                         </div>
                     </div>
@@ -4050,6 +4775,36 @@
                             <button id="participantsRaiseHandBtn">
                                 <i class="fas fa-hand-paper"></i>
                             </button>
+                            <div id="participantsAIDropdown" class="dropdown hidden">
+                                <button
+                                    id="participantsAIBtn"
+                                    class="dropdown-toggle"
+                                    type="button"
+                                    data-bs-toggle="dropdown"
+                                    aria-expanded="false"
+                                    aria-label="Filter by AI access"
+                                >
+                                    <i class="fas fa-robot"></i>
+                                </button>
+                                <ul
+                                    id="participantsAIMenu"
+                                    class="dropdown-menu dropdown-menu-end text-start participant-list-dropdown-menu"
+                                    aria-labelledby="participantsAIBtn"
+                                >
+                                    <li>
+                                        <button id="participantsWithAIBtn" type="button" aria-pressed="false">
+                                            <span class="participant-action-icon"><i class="fas fa-robot"></i></span>
+                                            <span class="participant-action-label">With AI access</span>
+                                        </button>
+                                    </li>
+                                    <li>
+                                        <button id="participantsWithoutAIBtn" type="button" aria-pressed="false">
+                                            <span class="participant-action-icon"><i class="fas fa-ban"></i></span>
+                                            <span class="participant-action-label">Without AI access</span>
+                                        </button>
+                                    </li>
+                                </ul>
+                            </div>
                             <div id="participantsHiddenDropdown" class="dropdown">
                                 <button
                                     id="participantsHiddenBtn"
@@ -4113,11 +4868,22 @@
                         <div class="chat-header-content">
                             <!-- CHAT ABOUT -->
                             <div id="chatAbout" class="chat-header-title text-start">
-                                <a data-toggle="modal" data-target="#view_info">
-                                    <img src="../images/all.png" alt="avatar" />
-                                </a>
+                                <button
+                                    id="chatBackBtn"
+                                    class="hidden"
+                                    type="button"
+                                    aria-label="Back to everyone"
+                                    data-aria-from-tooltip="true"
+                                >
+                                    <i class="fas fa-arrow-left"></i>
+                                </button>
+                                <img id="chatAboutAvatar" src="../images/all.png" alt="" />
                                 <div class="chat-about">
-                                    <h6 class="mb-0">Public chat</h6>
+                                    <span id="chatAboutLabel" class="chat-header-category">Chat</span>
+                                    <h6 class="mb-0">
+                                        <i id="chatAboutLock" class="fas fa-lock hidden" aria-hidden="true"></i>
+                                        <span id="chatAboutName">Everyone</span>
+                                    </h6>
                                 </div>
                             </div>
 
@@ -4142,10 +4908,10 @@
                                         <i class="fas fa-map-pin"></i>
                                     </button>
                                     <button id="chatMaxButton" class="hidden" aria-label="Maximize chat">
-                                        <i class="fas fa-expand"></i>
+                                        <i class="far fa-window-maximize"></i>
                                     </button>
                                     <button id="chatMinButton" class="hidden" aria-label="Restore chat">
-                                        <i class="fas fa-compress"></i>
+                                        <i class="far fa-window-restore"></i>
                                     </button>
                                 </div>
                                 <div class="chat-tool-group chat-menu-tools" aria-label="Chat actions">
@@ -4156,6 +4922,7 @@
                                             type="button"
                                             id="chatDropDownMenu"
                                             data-bs-toggle="dropdown"
+                                            data-bs-display="static"
                                             aria-expanded="false"
                                             aria-label="Chat menu"
                                         >
@@ -4163,12 +4930,9 @@
                                         </button>
                                         <ul class="dropdown-menu text-start" aria-labelledby="chatDropDownMenu">
                                             <li>
-                                                <hr />
-                                                <div class="transcription-switch-row">
+                                                <div class="menu-switch-row">
                                                     <i class="fa-solid fa-eye"></i>
-                                                    <label class="transcription-switch-label" for="showChatOnMsg"
-                                                        >Show on msg</label
-                                                    >
+                                                    <label for="showChatOnMsg">Auto-open chat</label>
                                                     <div class="form-check form-switch form-switch-md">
                                                         <input
                                                             class="form-check-input"
@@ -4179,12 +4943,47 @@
                                                     </div>
                                                 </div>
                                             </li>
-                                            <li id="speechMsgDiv">
-                                                <div class="transcription-switch-row">
-                                                    <i class="fas fa-volume-high"></i>
-                                                    <label class="transcription-switch-label" for="speechIncomingMsg"
-                                                        >Speech msg</label
+                                            <li>
+                                                <div id="chatOnVideoRow" class="menu-switch-row">
+                                                    <i class="fas fa-closed-captioning"></i>
+                                                    <span>Messages on video</span>
+                                                </div>
+                                                <div
+                                                    id="chatOnVideoOptions"
+                                                    class="menu-segments"
+                                                    role="group"
+                                                    aria-label="Messages on video"
+                                                >
+                                                    <button
+                                                        type="button"
+                                                        class="menu-segment"
+                                                        data-chat-on-video=""
+                                                        aria-pressed="true"
                                                     >
+                                                        Off
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="menu-segment"
+                                                        data-chat-on-video="top"
+                                                        aria-pressed="false"
+                                                    >
+                                                        Top
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="menu-segment"
+                                                        data-chat-on-video="bottom"
+                                                        aria-pressed="false"
+                                                    >
+                                                        Bottom
+                                                    </button>
+                                                </div>
+                                            </li>
+                                            <li id="speechMsgDiv">
+                                                <div class="menu-switch-row">
+                                                    <i class="fas fa-volume-high"></i>
+                                                    <label for="speechIncomingMsg">Read aloud</label>
                                                     <div class="form-check form-switch form-switch-md">
                                                         <input
                                                             class="form-check-input"
@@ -4195,11 +4994,9 @@
                                                 </div>
                                             </li>
                                             <li>
-                                                <div class="transcription-switch-row">
+                                                <div class="menu-switch-row">
                                                     <i class="fas fa-clock"></i>
-                                                    <label class="transcription-switch-label" for="chatTime12h"
-                                                        >12-hour time</label
-                                                    >
+                                                    <label for="chatTime12h">12-hour time</label>
                                                     <div class="form-check form-switch form-switch-md">
                                                         <input
                                                             class="form-check-input"
@@ -4210,18 +5007,20 @@
                                                 </div>
                                                 <hr />
                                             </li>
+                                            <!-- Private chat: AI assistants access, see updateChatAIGrants -->
+                                            <li id="chatAIGrants" class="hidden"></li>
                                             <li>
-                                                <button id="chatGhostButton" class="btn-sm">
-                                                    <i class="fas fa-circle-half-stroke"></i> Toggle bg
+                                                <button id="chatGhostButton">
+                                                    <i class="fas fa-circle-half-stroke"></i> Toggle transparency
                                                 </button>
                                             </li>
                                             <li>
-                                                <button id="chatSaveButton" class="btn-sm">
+                                                <button id="chatSaveButton">
                                                     <i class="fas fa-save"></i> Save messages
                                                 </button>
                                             </li>
                                             <li>
-                                                <button id="chatCleanButton" class="btn-sm">
+                                                <button id="chatCleanButton" class="menu-danger">
                                                     <i class="fas fa-trash"></i> Clear messages
                                                 </button>
                                             </li>
@@ -4292,11 +5091,21 @@
                         </div>
                     </div>
 
-                    <!-- CHAT TYPING INDICATOR -->
-                    <div id="chatTypingIndicator" class="chat-typing-indicator" aria-live="polite">
-                        <span id="chatTypingAvatars" class="chat-typing-avatars" aria-hidden="true"></span>
-                        <span id="chatTypingText" class="chat-typing-text"></span>
-                        <span class="chat-typing-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                    <div class="chat-status-row">
+                        <!-- CHAT TYPING INDICATOR -->
+                        <div id="chatTypingIndicator" class="chat-typing-indicator" aria-live="polite">
+                            <span id="chatTypingAvatars" class="chat-typing-avatars" aria-hidden="true"></span>
+                            <span id="chatTypingText" class="chat-typing-text"></span>
+                            <span class="chat-typing-dots" aria-hidden="true"
+                                ><span></span><span></span><span></span
+                            ></span>
+                        </div>
+
+                        <!-- STOP READING MESSAGES ALOUD -->
+                        <button id="chatStopSpeakingButton" class="chat-stop-speaking-btn hidden" type="button">
+                            <i class="fas fa-circle-stop"></i>
+                            <span>Stop speech</span>
+                        </button>
                     </div>
 
                     <!-- CHAT MESSAGE -->
@@ -4310,6 +5119,22 @@
                                     placeholder="Type a message..."
                                     rows="1"
                                 ></textarea>
+                                <button
+                                    id="chatPasteButton"
+                                    class="chat-toolbar-btn chat-input-action hidden"
+                                    type="button"
+                                    aria-label="Paste text"
+                                >
+                                    <i class="fas fa-paste"></i>
+                                </button>
+                                <button
+                                    id="chatCleanTextButton"
+                                    class="chat-toolbar-btn chat-input-action hidden"
+                                    type="button"
+                                    aria-label="Clear text"
+                                >
+                                    <i class="fas fa-xmark"></i>
+                                </button>
                             </div>
                             <span id="chatCharCount" class="chat-char-count" aria-live="polite"></span>
                             <div class="chat-toolbar">
@@ -4381,24 +5206,6 @@
                                             <i class="fas fa-microphone"></i>
                                         </button>
                                     </div>
-                                    <div class="chat-compose-tool-group chat-text-tool-group" aria-label="Text actions">
-                                        <button
-                                            id="chatPasteButton"
-                                            class="chat-toolbar-btn hidden"
-                                            type="button"
-                                            aria-label="Paste text"
-                                        >
-                                            <i class="fas fa-paste"></i>
-                                        </button>
-                                        <button
-                                            id="chatCleanTextButton"
-                                            class="chat-toolbar-btn chat-clear-text-btn hidden"
-                                            type="button"
-                                            aria-label="Clear text"
-                                        >
-                                            <i class="fas fa-trash"></i>
-                                        </button>
-                                    </div>
                                 </div>
                                 <div class="chat-toolbar-right">
                                     <button
@@ -4431,10 +5238,10 @@
                             <i class="fas fa-map-pin"></i>
                         </button>
                         <button id="pollMaxButton" class="hidden" aria-label="Maximize polls">
-                            <i class="fas fa-expand"></i>
+                            <i class="far fa-window-maximize"></i>
                         </button>
                         <button id="pollMinButton" class="hidden" aria-label="Restore polls">
-                            <i class="fas fa-compress"></i>
+                            <i class="far fa-window-restore"></i>
                         </button>
                     </div>
                     <div class="poll-tool-group poll-document-tools" aria-label="Poll actions">
@@ -4605,7 +5412,7 @@
                 <div class="editor-header-btns">
                     <div class="editor-tool-group editor-session-tools" aria-label="Editor mode">
                         <button
-                            id="editorTogglePin"
+                            id="editorRoom__pin"
                             class="fas fa-map-pin hidden"
                             aria-label="Pin editor"
                             aria-pressed="false"
@@ -4658,7 +5465,7 @@
                             <button data-panel-action-target="editorSaveBtn">
                                 <i class="fas fa-floppy-disk"></i> Save
                             </button>
-                            <button data-panel-action-target="editorCleanBtn">
+                            <button class="menu-danger" data-panel-action-target="editorCleanBtn">
                                 <i class="fas fa-trash"></i> Clear
                             </button>
                         </div>
@@ -4689,10 +5496,10 @@
                                 aria-pressed="false"
                             ></button>
                             <button id="transcriptionMaxBtn" aria-label="Maximize transcription">
-                                <i class="fas fa-expand"></i>
+                                <i class="far fa-window-maximize"></i>
                             </button>
                             <button id="transcriptionMinBtn" class="hidden" aria-label="Restore transcription">
-                                <i class="fas fa-compress"></i>
+                                <i class="far fa-window-restore"></i>
                             </button>
                         </div>
                         <div
@@ -4705,6 +5512,7 @@
                                     type="button"
                                     id="transcriptionDropDownMenu"
                                     data-bs-toggle="dropdown"
+                                    data-bs-display="static"
                                     aria-expanded="false"
                                     aria-label="Transcription menu"
                                 >
@@ -4712,12 +5520,9 @@
                                 </button>
                                 <ul class="dropdown-menu text-start" aria-labelledby="transcriptionDropDownMenu">
                                     <li>
-                                        <hr />
-                                        <div class="transcription-switch-row">
+                                        <div class="menu-switch-row">
                                             <i class="fa-solid fa-eye"></i>
-                                            <label class="transcription-switch-label" for="transcriptShowOnMsg"
-                                                >Show on msg</label
-                                            >
+                                            <label for="transcriptShowOnMsg">Auto-open</label>
                                             <div class="form-check form-switch form-switch-md">
                                                 <input
                                                     class="form-check-input"
@@ -4729,11 +5534,9 @@
                                         </div>
                                     </li>
                                     <li>
-                                        <div class="transcription-switch-row">
+                                        <div class="menu-switch-row">
                                             <i class="fa-solid fa-share-nodes"></i>
-                                            <label class="transcription-switch-label" for="transcriptSendToAll"
-                                                >Send to all</label
-                                            >
+                                            <label for="transcriptSendToAll">Send to all</label>
                                             <div class="form-check form-switch form-switch-md">
                                                 <input
                                                     class="form-check-input"
@@ -4746,11 +5549,9 @@
                                         <hr />
                                     </li>
                                     <li id="transcriptWhisperLi" class="hidden">
-                                        <div class="transcription-switch-row">
+                                        <div class="menu-switch-row">
                                             <i class="fa-solid fa-wand-magic-sparkles"></i>
-                                            <label class="transcription-switch-label" for="transcriptWhisperMode"
-                                                >Whisper mode</label
-                                            >
+                                            <label for="transcriptWhisperMode">Whisper mode</label>
                                             <div class="form-check form-switch form-switch-md">
                                                 <input
                                                     class="form-check-input"
@@ -4763,20 +5564,20 @@
                                     </li>
                                     <li>
                                         <button id="transcriptionGhostBtn">
-                                            <i class="fas fa-circle-half-stroke"></i>&nbsp;Toggle bg
+                                            <i class="fas fa-circle-half-stroke"></i> Toggle transparency
                                         </button>
                                     </li>
                                     <li id="transcriptionAllLi" class="hidden">
                                         <button id="transcriptionAllBtn">
-                                            <i class="fas fa-play"></i>&nbsp;Start for all
+                                            <i class="fas fa-play"></i> Start for all
                                         </button>
                                     </li>
                                     <li>
-                                        <button id="transcriptionSaveBtn"><i class="fas fa-save"></i>&nbsp;Save</button>
+                                        <button id="transcriptionSaveBtn"><i class="fas fa-save"></i> Save</button>
                                     </li>
                                     <li>
-                                        <button id="transcriptionCleanBtn">
-                                            <i class="fas fa-trash"></i>&nbsp;Clear
+                                        <button id="transcriptionCleanBtn" class="menu-danger">
+                                            <i class="fas fa-trash"></i> Clear
                                         </button>
                                     </li>
                                 </ul>
@@ -4860,10 +5661,10 @@
                             aria-pressed="false"
                         ></button>
                         <button id="breakoutMaxButton" aria-label="Maximize breakout rooms">
-                            <i class="fas fa-expand"></i>
+                            <i class="far fa-window-maximize"></i>
                         </button>
                         <button id="breakoutMinButton" class="hidden" aria-label="Restore breakout rooms">
-                            <i class="fas fa-compress"></i>
+                            <i class="far fa-window-restore"></i>
                         </button>
                         <button id="breakoutRefreshBtn" class="fas fa-sync-alt" aria-label="Refresh rooms"></button>
                         <button
@@ -5141,7 +5942,7 @@ Note</textarea>
                         data-template-text="emptyStateSubtitle"
                     ></span>
                     <span class="mirotalk-file-dropzone-helper" data-template-text="helperText"></span>
-                    <span id="mirotalkFileBrowseBtn" class="mirotalk-file-dropzone-cta">Browse files</span>
+                    <span id="mirotalkFileBrowseBtn" class="mirotalk-file-dropzone-cta">Browse file</span>
                 </button>
                 <div id="mirotalkFilePreview" class="mirotalk-file-preview" hidden>
                     <div class="mirotalk-file-preview-icon"><i class="fas fa-file-alt"></i></div>
@@ -5201,96 +6002,154 @@ Note</textarea>
             <div data-template-text="message"></div>
         </template>
 
+        <template id="popupShareCountryTemplate">
+            <div class="notranslate" data-template-text="message"></div>
+            <p class="popup-country-note">Only your country is shared, not your exact position.</p>
+        </template>
+
+        <template id="popupPeerCountryTemplate">
+            <div class="notranslate" data-template-text="message"></div>
+            <p class="popup-country-note">Based on the IP address: a VPN or proxy can change it.</p>
+        </template>
+
+        <!-- Same cards as popupShareMediaTemplate -->
         <template id="popupRemoteControlConfirmTemplate">
-            <div class="remote-control remote-control--request">
-                <div class="remote-control__icon"><i class="fas fa-desktop" aria-hidden="true"></i></div>
-                <p class="remote-control__target">
-                    <i class="fas fa-user" aria-hidden="true"></i>
-                    <b data-template-text="name"></b>
-                </p>
-                <p class="remote-control__text">Ask permission to control their mouse and keyboard with RustDesk.</p>
-                <ol class="remote-control__steps remote-control__steps--card">
-                    <li>They can accept or decline your request.</li>
-                    <li>If they accept, they share their RustDesk ID and one-time password.</li>
-                    <li>Open RustDesk and connect with their ID.</li>
-                </ol>
-                <p class="remote-control__note remote-control__note--info">
+            <div class="share-media-popup remote-control">
+                <div class="share-media-popup__card remote-control__row">
+                    <span class="share-media-popup__file-icon"
+                        ><i class="fas fa-computer-mouse" aria-hidden="true"></i
+                    ></span>
+                    <span class="share-media-popup__file-meta">
+                        <strong class="notranslate" data-template-text="name"></strong>
+                        <span>Ask permission to control their mouse and keyboard with RustDesk.</span>
+                    </span>
+                </div>
+                <p class="share-media-popup__hint">
                     <i class="fas fa-circle-info" aria-hidden="true"></i>
                     <span>Both of you need the RustDesk app.</span>
-                </p>
-                <p class="remote-control__note remote-control__note--safe">
-                    <i class="fas fa-shield-halved" aria-hidden="true"></i>
-                    <span
-                        >Sending a request does not start remote control. The participant stays in control and can end
-                        the session anytime.</span
-                    >
                 </p>
             </div>
         </template>
 
         <template id="popupRemoteControlPromptTemplate">
-            <div class="remote-control">
-                <div class="remote-control__icon"><i class="fas fa-computer-mouse"></i></div>
-                <p class="remote-control__text">
-                    <b data-template-text="name"></b> asks to control your mouse and keyboard with RustDesk.
+            <div class="share-media-popup remote-control">
+                <p class="share-media-popup__intro">
+                    <b class="notranslate" data-template-text="name"></b>
+                    <span>asks to control your mouse and keyboard with RustDesk.</span>
                 </p>
-                <ol class="remote-control__steps">
-                    <li>
-                        Open RustDesk
-                        <a data-template-attr-href="downloadUrl" target="_blank" rel="noopener noreferrer"
-                            >(get it here)</a
+                <a
+                    class="share-media-popup__card share-media-popup__file"
+                    data-template-attr-href="downloadUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                >
+                    <span class="share-media-popup__file-icon"
+                        ><i class="fas fa-computer-mouse" aria-hidden="true"></i
+                    ></span>
+                    <span class="share-media-popup__file-meta">
+                        <strong>RustDesk app</strong>
+                        <span>Open it on this device, or install it first.</span>
+                    </span>
+                    <span class="share-media-popup__file-cta">
+                        <i class="fas fa-download" aria-hidden="true"></i>
+                        <span>Get RustDesk</span>
+                    </span>
+                </a>
+                <div class="share-media-popup__card">
+                    <div class="share-media-popup__card-title">
+                        <i class="fas fa-id-badge" aria-hidden="true"></i>
+                        <span>Your RustDesk details</span>
+                    </div>
+                    <p class="share-media-popup__hint">Copy them from the RustDesk window.</p>
+                    <div class="remote-control__input">
+                        <label for="remoteControlId">RustDesk ID</label>
+                        <div class="share-media-popup__field">
+                            <i class="fas fa-hashtag" aria-hidden="true"></i>
+                            <input
+                                id="remoteControlId"
+                                type="text"
+                                inputmode="numeric"
+                                placeholder="123 456 789"
+                                autocomplete="off"
+                                spellcheck="false"
+                                aria-describedby="remoteControlIdError"
+                            />
+                        </div>
+                        <p
+                            id="remoteControlIdError"
+                            class="share-media-popup__status is-invalid"
+                            aria-live="polite"
+                            hidden
                         >
-                    </li>
-                    <li>Enter your ID and one-time password below</li>
-                </ol>
-                <label class="remote-control__field">
-                    <i class="fas fa-id-badge"></i>
-                    <input
-                        id="remoteControlId"
-                        type="text"
-                        inputmode="numeric"
-                        placeholder="RustDesk ID"
-                        autocomplete="off"
-                        spellcheck="false"
-                    />
-                </label>
-                <label class="remote-control__field">
-                    <i class="fas fa-key"></i>
-                    <input
-                        id="remoteControlPassword"
-                        type="password"
-                        placeholder="One-time password"
-                        autocomplete="off"
-                        spellcheck="false"
-                    />
-                </label>
-                <p class="remote-control__warning">
-                    <i class="fas fa-triangle-exclamation"></i>
-                    Only allow people you trust. You can end the session anytime from RustDesk.
+                            <i class="fas fa-triangle-exclamation" aria-hidden="true"></i>
+                            <span>Enter a valid RustDesk ID</span>
+                        </p>
+                    </div>
+                    <div class="remote-control__input">
+                        <label for="remoteControlPassword">One-time password</label>
+                        <div class="share-media-popup__field">
+                            <i class="fas fa-key" aria-hidden="true"></i>
+                            <input
+                                id="remoteControlPassword"
+                                type="password"
+                                autocomplete="off"
+                                spellcheck="false"
+                                aria-describedby="remoteControlPasswordError"
+                            />
+                            <button
+                                id="remoteControlPasswordToggle"
+                                class="remote-control__toggle"
+                                type="button"
+                                aria-label="Show password"
+                                aria-pressed="false"
+                            >
+                                <i class="fas fa-eye" aria-hidden="true"></i>
+                            </button>
+                        </div>
+                        <p
+                            id="remoteControlPasswordError"
+                            class="share-media-popup__status is-invalid"
+                            aria-live="polite"
+                            hidden
+                        >
+                            <i class="fas fa-triangle-exclamation" aria-hidden="true"></i>
+                            <span>Enter a valid RustDesk password</span>
+                        </p>
+                    </div>
+                </div>
+                <p class="share-media-popup__hint remote-control__warning">
+                    <i class="fas fa-triangle-exclamation" aria-hidden="true"></i>
+                    <span>Only allow people you trust. You can end the session anytime from RustDesk.</span>
                 </p>
             </div>
         </template>
 
         <template id="popupRemoteControlReadyTemplate">
-            <div class="remote-control">
-                <div class="remote-control__icon remote-control__icon--ok"><i class="fas fa-circle-check"></i></div>
-                <p class="remote-control__text">
-                    <b data-template-text="name"></b> accepted your
-                    <span class="remote-control__highlight">remote control</span> request.
+            <div class="share-media-popup remote-control">
+                <p class="share-media-popup__intro">
+                    <b class="notranslate" data-template-text="name"></b>
+                    <span>accepted your remote control request.</span>
                 </p>
-                <div class="remote-control__credential">
-                    <span>ID</span>
-                    <code data-template-text="id"></code>
-                    <button type="button" data-copy="id" title="Copy ID"><i class="far fa-copy"></i></button>
+                <div class="share-media-popup__card remote-control__credentials">
+                    <div class="remote-control__credential">
+                        <span>RustDesk ID</span>
+                        <code class="notranslate" data-template-text="id"></code>
+                        <button type="button" data-copy="id" aria-label="Copy ID">
+                            <i class="far fa-copy" aria-hidden="true"></i>
+                        </button>
+                    </div>
+                    <div class="remote-control__credential">
+                        <span>One-time password</span>
+                        <code class="notranslate" data-template-text="password"></code>
+                        <button type="button" data-copy="password" aria-label="Copy password">
+                            <i class="far fa-copy" aria-hidden="true"></i>
+                        </button>
+                    </div>
                 </div>
-                <div class="remote-control__credential">
-                    <span>Password</span>
-                    <code data-template-text="password"></code>
-                    <button type="button" data-copy="password" title="Copy password">
-                        <i class="far fa-copy"></i>
-                    </button>
-                </div>
-                <p class="remote-control__hint">On desktop, RustDesk asks for the password: paste it when prompted.</p>
+                <p class="share-media-popup__hint">
+                    <i class="fas fa-circle-info" aria-hidden="true"></i>
+                    <span>On desktop, RustDesk asks for the password: paste it when prompted.</span>
+                </p>
             </div>
         </template>
 
@@ -5357,6 +6216,13 @@ Note</textarea>
                         class="invite-people-note invite-people-when notranslate"
                         aria-live="polite"
                     ></p>
+                    <label id="invitePeoplePassword" class="invite-people-password" hidden>
+                        <input id="invitePeopleIncludePassword" type="checkbox" />
+                        <span>
+                            <strong>Include password</strong>
+                            <small>Anyone who sees the invitation can join.</small>
+                        </span>
+                    </label>
                     <div class="invite-people-actions">
                         <button id="invitePeopleIcs" class="invite-people-action" type="button">
                             <i class="fas fa-download" aria-hidden="true"></i>
@@ -5369,7 +6235,24 @@ Note</textarea>
                             rel="noopener noreferrer"
                             title="Add to Google Calendar (opens in a new tab)"
                         >
-                            <i class="fab fa-google" aria-hidden="true"></i>
+                            <svg class="invite-people-brand" viewBox="0 0 48 48" aria-hidden="true">
+                                <path
+                                    fill="#EA4335"
+                                    d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+                                />
+                                <path
+                                    fill="#4285F4"
+                                    d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+                                />
+                                <path
+                                    fill="#FBBC05"
+                                    d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+                                />
+                                <path
+                                    fill="#34A853"
+                                    d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+                                />
+                            </svg>
                             <span>Google Calendar</span>
                         </a>
                         <a
@@ -5379,7 +6262,12 @@ Note</textarea>
                             rel="noopener noreferrer"
                             title="Add to Outlook Calendar (opens in a new tab)"
                         >
-                            <i class="fab fa-microsoft" aria-hidden="true"></i>
+                            <svg class="invite-people-brand" viewBox="0 0 48 48" aria-hidden="true">
+                                <rect x="16" y="8" width="28" height="32" rx="3" fill="#28A8EA" />
+                                <rect x="16" y="24" width="28" height="16" rx="3" fill="#0364B8" />
+                                <rect x="4" y="12" width="24" height="24" rx="3" fill="#0078D4" />
+                                <ellipse cx="16" cy="24" rx="6" ry="7.5" fill="none" stroke="#fff" stroke-width="3.2" />
+                            </svg>
                             <span>Outlook Calendar</span>
                         </a>
                         <button id="invitePeopleCopyInvitation" class="invite-people-action" type="button">
@@ -5481,7 +6369,8 @@ Note</textarea>
                         class="breakout-room-join-btn"
                         type="button"
                         aria-label="Join breakout room"
-                        data-template-attr-onclick="joinOnClick"
+                        data-template-attr-data-room-id="roomId"
+                        onclick="presenterJoinBreakoutRoom(this.dataset.roomId)"
                     >
                         <i class="fas fa-sign-in-alt"></i> Join
                     </button>
@@ -5489,7 +6378,8 @@ Note</textarea>
                         class="breakout-room-msg-btn"
                         type="button"
                         aria-label="Send message to this room"
-                        data-template-attr-onclick="messageOnClick"
+                        data-template-attr-data-room-id="roomId"
+                        onclick="broadcastToBreakoutRooms(this.dataset.roomId)"
                         title="Send message to this room"
                     >
                         <i class="fas fa-paper-plane"></i>
@@ -5693,8 +6583,7 @@ Note</textarea>
         </template>
 
         <template id="participantListActionButtonsTemplate">
-            <br />
-            <div class="about-buttons mt5" data-template-html="buttons"></div>
+            <div class="about-buttons" data-template-html="buttons"></div>
         </template>
 
         <!-- Utility Templates -->

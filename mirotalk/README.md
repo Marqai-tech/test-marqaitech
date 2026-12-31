@@ -156,6 +156,44 @@ docker compose logs -f          # confirm it boots and binds the RTC range
 
 ## 2. HTTPS for the SFU
 
+### Local dev (VALIDATED 2026-12-31 — use this topology)
+
+The loopback-proxy mode (`MIROTALK_URL=http://localhost:3010`) has a hard
+limitation: **`next dev` does not proxy WebSocket upgrades through rewrites**,
+so the MiroTalk room UI inside a same-origin `/join?...` iframe can never
+connect its socket.io (`transports: ['websocket']` only) — the room page
+loads but stays on the spinner forever. On Vercel the platform router
+proxies WS, but local `next dev`/`next start` do not.
+
+The topology that DOES work locally (and mirrors production exactly —
+the iframe loads the SFU origin directly):
+
+```bash
+# 1. SFU: serve TLS directly (httpolyglot serves both http+https on 3010).
+#    The shipped app/ssl/cert.pem is a placeholder — generate your own:
+cd mirotalksfu/app/ssl
+openssl req -x509 -newkey rsa:2048 -keyout key.pem -out cert.pem -days 30 -nodes \
+  -subj "/CN=<your-LAN-IP>" -addext "subjectAltName=IP:<your-LAN-IP>,DNS:localhost"
+
+# 2. HRMS backend (.env): point at the DIRECT SFU URL (NOT localhost —
+#    non-loopback hostnames keep joinUrlForClient() from rewriting to the
+#    broken same-origin proxy path):
+MIROTALK_URL=https://<your-LAN-IP>:3010
+MIROTALK_API_KEY=<same as API_KEY_SECRET>
+
+# 3. Node must trust the self-signed cert for the server-side mint call:
+NODE_EXTRA_CA_CERTS=/path/to/mirotalksfu/app/ssl/cert.pem npm run dev
+
+# 4. Browser: the HRMS page must run on http://localhost:3000 (secure context
+#    for getUserMedia); the iframe at https://<LAN-IP>:3010 is a secure
+#    context too. Accept the self-cert warning once, or test headless with
+#    --ignore-certificate-errors.
+```
+
+E2E scripts that validate the whole path (login → schedule → join → SFU
+room with media): `scripts/e2e-sfu-meetings.cjs`, `scripts/e2e-sfu-scenarios.cjs`,
+`scripts/e2e-sfu-three-peers.cjs`.
+
 ### Production (public server) — Caddy, automatic Let's Encrypt
 
 ```caddyfile
@@ -264,6 +302,13 @@ How it stays version-safe:
   (`docker cp mirotalksfu:/src/public/views/Room.html …`), injects the
   stylesheet link and rewrites `custom/Room.html` in place — so the HTML
   always matches your image version, never the repo snapshot.
+- **⚠️ ALWAYS re-run `setup.sh` (or re-extract Room.html) after pulling a
+  NEW `mirotalksfu` image.** The committed `custom/Room.html` is a snapshot
+  of mirotalksfu **v3.2.15** (2026-12-30). Mounting an OLDER snapshot over a
+  NEWER image breaks the room UI completely — the page loads but renders an
+  EMPTY body with an eternal spinner (the new `Room.js` cannot find the DOM
+  elements the old HTML lacks). This exact skew was diagnosed and fixed on
+  2026-12-31; the committed snapshot now matches image v3.2.15.
 - To disable stage mode: remove the two `volumes:` entries in
   `docker-compose.yml` and `docker compose up -d --force-recreate`.
 

@@ -28,6 +28,15 @@
 
 ## 2. Deploy the SFU (Docker)
 
+> **⚠️ Room.html version skew (diagnosed 2026-12-31).** The compose file
+> mounts `mirotalk/custom/Room.html` (upstream Room.html + the stage-mode
+> `<link>`) into the container. That snapshot must match your image version:
+> mounting an OLDER Room.html over a NEWER image leaves the room page with an
+> EMPTY body and an eternal spinner (the new Room.js can't find its DOM).
+> The committed snapshot matches **mirotalksfu v3.2.15** (2026-12-30). After
+> pulling a new image, re-run `bash mirotalk/setup.sh` so it re-extracts
+> Room.html from YOUR container before re-mounting.
+
 ```bash
 # on the VM — any Linux x64 with Docker + docker compose
 git clone https://github.com/miroslavpejic85/mirotalksfu.git
@@ -134,6 +143,14 @@ Vercel project → Settings → Environment Variables:
 | `MIROTALK_API_KEY` | already configured (production/preview/development) |
 | `MIROTALK_URL` | `https://sfu.your-domain.com` |
 
+> **Diagnosis note (2026-12-31):** the Vercel project had `MIROTALK_API_KEY`
+> set but `MIROTALK_URL` **missing entirely** — so scheduled-meeting joins
+> returned `503 MEETINGS_SFU_NOT_CONFIGURED` (by design, no P2P fallback)
+> while chat calls silently used the native WebRTC mesh. Both variables must
+> be set (and the project redeployed) for the Meetings module to run on the
+> SFU. Until an SFU host exists, do NOT set `MIROTALK_URL` to a placeholder —
+> a dead URL turns every join into a 502 instead of the actionable 503.
+
 Then **redeploy once**. Provisioning switches automatically:
 scheduled meetings mint per-participant SFU join URLs, legacy meeting rooms
 provisioned earlier are migrated to the SFU on the next join, and chat calls
@@ -150,8 +167,11 @@ move to the SFU as well (this is the pre-existing chat behavior — unchanged).
 4. Audio both directions, mic/camera toggles, screen share, leave + rejoin.
 5. In Chrome: `chrome://webrtc-internals` → the selected candidate pair should
    be `host`/`srflx` UDP toward the SFU IP; DTLS state `connected`.
-6. SFU stats: `curl -H "authorization: $API_KEY_SECRET" https://sfu.your-domain.com/api/v1/rooms`
-   → `totalRooms` / `totalUsers` reflect the live meeting.
+6. SFU stats: `curl -H "authorization: $API_KEY_SECRET" https://sfu.your-domain.com/api/v1/stats`
+   → `totalRooms` / `totalUsers` reflect the live meeting. (Per-room peer
+   detail: `GET /api/v1/meeting/<room>` — enable with `API_ALLOW_MEETING=true`
+   in the SFU `.env`. There is NO `/api/v1/rooms` endpoint in current
+   MiroTalk SFU versions.)
 
 ## 7. Troubleshooting quick map
 
@@ -161,4 +181,6 @@ move to the SFU as well (this is the pre-existing chat behavior — unchanged).
 | Join API 502 "Video meeting server did not return a join URL" | SFU down, or `API_KEY_SECRET` ≠ `MIROTALK_API_KEY`, or non-2xx from `POST /api/v1/join` |
 | Room iframe refuses to load / CSP error in console | `ALLOWED_EMBED_ORIGINS` must include the HRMS origin(s) |
 | Tiles black / eternal spinner from other networks | `SFU_ANNOUNCED_IP` not set to the public IP, or 40000–40100/UDP blocked |
+| Room iframe loads but stays empty / eternal spinner | **Room.html version skew** — `mirotalk/custom/Room.html` mounted over a NEWER image; re-run `bash mirotalk/setup.sh` |
+| Local dev (`next dev`): room page loads, socket never connects | `next dev` rewrites do NOT proxy WebSocket upgrades — use the direct-SFU topology in mirotalk/README.md §2 |
 | Participants rejected as unauthorized | `HOST_USERS_FROM_DB=true` + `USERS_API_ENDPOINT` reachable + `USERS_API_SECRET` = `MIROTALK_API_KEY` and the joining employee exists in the HRMS DB |
