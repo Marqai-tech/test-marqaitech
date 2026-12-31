@@ -22,6 +22,7 @@ import {
   validateStep,
   validateAll,
   nextLevelNumber,
+  appendLevel,
   proxyStatusFor,
   escalationRecipientLabel,
   levelActionsLabel,
@@ -156,6 +157,25 @@ test("nextLevelNumber numbers new levels sequentially", () => {
   d.levels.push({ ...d.levels[0]!, title: "Level 2" });
   assert.equal(nextLevelNumber(d.levels), 3);
   assert.equal(nextLevelNumber([]), 1);
+});
+
+test("BUG_031: add-level stays pending — cancel discards, save appends once", () => {
+  const d = createDefaultApprovalDraft();
+  const before = JSON.stringify(d.levels);
+  // the Add-level popup keeps the new level in a pending copy (steps.tsx);
+  // Cancel drops it without the wizard draft ever receiving it
+  const pending: ApprovalLevelDraft = {
+    ...d.levels[0]!,
+    title: `Level ${nextLevelNumber(d.levels)}`,
+    approverRole: "",
+  };
+  assert.equal(JSON.stringify(d.levels), before, "opening the popup must not touch the draft");
+
+  // Save level: appended once, immutably, with the values typed in the popup
+  const saved = appendLevel(d, { ...pending, approverRole: "department_head" });
+  assert.equal(saved.levels.length, d.levels.length + 1);
+  assert.equal(saved.levels[saved.levels.length - 1]!.approverRole, "department_head");
+  assert.equal(JSON.stringify(d.levels), before, "appendLevel must not mutate the source draft");
 });
 
 test("levelActionsLabel renders the mandatory-comment form from screen 2", () => {

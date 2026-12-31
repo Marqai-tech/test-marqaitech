@@ -238,6 +238,13 @@ export function nextLevelNumber(levels: ApprovalLevelDraft[]): number {
   return levels.length + 1;
 }
 
+/** BUG_031: immutable append used ONLY by the Save-level path of the
+ * Add-level popup. The popup keeps its new level in a pending copy, so
+ * Cancel discards it instead of leaving an unconfigured row in the draft. */
+export function appendLevel(d: ApprovalWorkflowDraft, level: ApprovalLevelDraft): ApprovalWorkflowDraft {
+  return { ...d, levels: [...d.levels, level] };
+}
+
 /** Screen 2 action line: "Approve - Reject (comment mandatory)". The comment
  * suffix attaches to the Reject word itself, so a Recommend step follows it:
  * "Approve - Reject (comment mandatory) - Recommend". */

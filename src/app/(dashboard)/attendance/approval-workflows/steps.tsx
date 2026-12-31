@@ -22,6 +22,7 @@ import {
   AW_LEVEL_ACTIONS,
   AW_SCENARIOS,
   awGroupByKey,
+  appendLevel,
   levelActionsLabel,
   escalationRecipientLabel,
   nextLevelNumber,
@@ -73,6 +74,10 @@ const LEVEL_BEHAVIOURS = [
 export function StepHierarchy(p: AwStepProps) {
   const { draft, set, errors, scope } = p;
   const [editing, setEditing] = useState<number | null>(null);
+  /* BUG_031: the Add-level popup keeps the new level in a pending copy —
+   * it enters the wizard draft only through "Save level", so Cancel
+   * (and × / overlay) discards it and leaves the draft untouched. */
+  const [pendingAdd, setPendingAdd] = useState<ApprovalLevelDraft | null>(null);
 
   const addLevel = () => {
     const n = nextLevelNumber(draft.levels);
@@ -89,8 +94,7 @@ export function StepHierarchy(p: AwStepProps) {
       commentOnReject: true,
       mandatory: true,
     };
-    set('levels', [...draft.levels, level]);
-    setEditing(draft.levels.length); // open the edit modal for the new level
+    setPendingAdd(level); // open the edit modal for the new (pending) level
   };
 
   const removeLevel = (i: number) => {
@@ -201,7 +205,20 @@ export function StepHierarchy(p: AwStepProps) {
       </div>
 
       {/* edit modal (screen 3: Edit level N — Attendance Regularisation) */}
-      {editing !== null && draft.levels[editing] ? (
+      {pendingAdd ? (
+        <EditLevelModal
+          level={pendingAdd}
+          index={draft.levels.length}
+          scope={scope}
+          errors={errors}
+          onChange={(patch) => {
+            /* BUG_031: Save level appends the pending copy to the draft;
+             * Cancel never reaches this — the copy is simply dropped. */
+            set('levels', appendLevel(draft, { ...pendingAdd, ...patch }).levels);
+          }}
+          onClose={() => setPendingAdd(null)}
+        />
+      ) : editing !== null && draft.levels[editing] ? (
         <EditLevelModal
           level={draft.levels[editing]}
           index={editing}
