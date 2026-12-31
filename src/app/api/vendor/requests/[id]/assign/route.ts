@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import { notifyBgvEvent, BGV_TERMINAL_STATUSES, BGV_WORKABLE_STATUSES, labelForStatus } from '@/lib/bgv';
+import { notifyBgvEvent, BGV_TERMINAL_STATUSES, BGV_WORKABLE_STATUSES, labelForStatus, writeAudit } from '@/lib/bgv';
 
 const CORS = { 'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers: CORS }); }
@@ -167,7 +167,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       }
     }
 
-    await db.auditLog.create({ data: { userId: admin.id, action: 'BGV_REQUEST_ASSIGNED', module: 'bgv', details: `${isReassignment ? 'Reassigned' : 'Assigned'} request ${requestId} (${bgvReq.caseNumber || ''}) to ${emp.email}${isReassignment ? ` — ${reason}` : ''}` } }).catch(() => null);
+    await writeAudit(db, { userId: admin.id, actorEmail: admin.email, action: 'BGV_REQUEST_ASSIGNED', module: 'bgv',
+      details: `${isReassignment ? 'Reassigned' : 'Assigned'} request ${requestId} (${bgvReq.caseNumber || ''}) to ${emp.email}${isReassignment ? ` — ${reason}` : ''}` });
 
     return NextResponse.json({
       message: `Case assigned to ${emp.name} (${emp.email}).`,

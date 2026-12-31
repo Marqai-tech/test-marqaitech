@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { hashPassword } from '@/lib/auth';
 import { sha256 } from '@/lib/bgv';
+import { writeAudit } from '@/lib/bgv';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -84,14 +85,11 @@ export async function POST(req: NextRequest) {
     }
 
     const vu = consumedRows[0];
-    await db.auditLog.create({
-      data: {
-        userId: vu.id,
-        action: 'VENDOR_PASSWORD_RESET_COMPLETED',
-        module: 'vendor',
-        details: `Vendor user ${vu.email} set a new password via a single-use recovery link`,
-      },
-    }).catch(() => null);
+    await writeAudit(db, {
+      userId: vu.id, actorEmail: vu.email,
+      action: 'VENDOR_PASSWORD_RESET_COMPLETED', module: 'vendor',
+      details: `Vendor user ${vu.email} set a new password via a single-use recovery link`,
+    });
 
     return NextResponse.json({ ok: true, message: 'Password updated. You can now sign in with your new password.', email: vu.email }, { headers: CORS });
   } catch (error) {

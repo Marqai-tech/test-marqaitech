@@ -438,3 +438,37 @@ export async function generateStandardReportPdf(
 
   return Buffer.from(doc.output('arraybuffer'));
 }
+
+/**
+ * BUG-BGV-001 fix — FK-safe audit write for vendor flows.
+ *
+ * AuditLog.userId carries a real foreign key to User.id. Vendor actors are
+ * VendorUser rows ("vu-…"), NOT User rows, so db.auditLog.create with
+ * userId: vu.id violated the constraint and the .catch(() => null) guard
+ * silently dropped the entire audit record. Vendor actions were therefore
+ * invisible in the audit trail (assign / check save / evidence upload /
+ * report submit / vendor logins).
+ *
+ * writeAudit() verifies the userId against User first: real User rows keep
+ * full attribution; VendorUser (or any non-User) actors are recorded with
+ * userId=null and a "[vendor:<email>]" prefix in details so the trail is
+ * complete either way. Audit failures never break the API response.
+ */
+export async function writeAudit(
+  db: any,
+  opts: { userId?: string | null; actorEmail?: string | null; action: string; module: string; details?: string },
+): Promise<void> {
+  try {
+    let uid = opts.userId || null;
+    if (uid) {
+      const u = await db.user.findUnique({ where: { id: uid }, select: { id: true } }).catch(() => null);
+      if (!u) uid = null;
+    }
+    const details = !uid && opts.actorEmail
+      ? `[vendor:${opts.actorEmail}] ${opts.details || ''}`.trim()
+      : (opts.details || null);
+    await db.auditLog.create({ data: { userId: uid, action: opts.action, module: opts.module, details } });
+  } catch {
+    /* audit must never fail the request */
+  }
+}

@@ -1,11 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import {
-  CHECK_RESULTS, RESULTS_REQUIRING_REASON, BGV_WORKABLE_STATUSES,
+import { CHECK_RESULTS, RESULTS_REQUIRING_REASON, BGV_WORKABLE_STATUSES,
   notifyBgvEvent, generateStandardReportPdf, VENDOR_PDF_MAX_BYTES,
-  type ReportSnapshot, type SnapshotCheck,
-} from '@/lib/bgv';
+  type ReportSnapshot, type SnapshotCheck, writeAudit } from '@/lib/bgv';
 
 const CORS = { 'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers: CORS }); }
@@ -327,10 +325,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       });
     }
 
-    await db.auditLog.create({
-      data: { userId: vu.id, action: 'BGV_REPORT_SUBMITTED', module: 'bgv',
-              details: `Report v${report.version} submitted for request ${requestId} (${bgvReq.caseNumber || ''})` },
-    }).catch(() => null);
+    await writeAudit(db, { userId: vu.id, actorEmail: vu.email, action: 'BGV_REPORT_SUBMITTED', module: 'bgv',
+      details: `Report v${report.version} submitted for request ${requestId} (${bgvReq.caseNumber || ''})` });
 
     return NextResponse.json({
       message: `Report v${report.version} submitted to HR. You cannot edit this version anymore.`,

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { sha256, PASSWORD_RESET_TTL_MINUTES, resolveBaseUrl } from '@/lib/bgv';
 import { randomBytes } from 'crypto';
+import { writeAudit } from '@/lib/bgv';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -88,14 +89,11 @@ export async function POST(req: NextRequest) {
     const resetUrl = `${base}/vendor/reset-password?token=${encodeURIComponent(rawToken)}`;
 
     // Audit the request (no token material in the log).
-    await db.auditLog.create({
-      data: {
-        userId: vu.id,
-        action: 'VENDOR_PASSWORD_RESET_REQUESTED',
-        module: 'vendor',
-        details: `Password reset requested for vendor user ${vu.email} (link expires ${expiresAt.toISOString()})`,
-      },
-    }).catch(() => null);
+    await writeAudit(db, {
+      userId: vu.id, actorEmail: vu.email,
+      action: 'VENDOR_PASSWORD_RESET_REQUESTED', module: 'vendor',
+      details: `Password reset requested for vendor user ${vu.email} (link expires ${expiresAt.toISOString()})`,
+    });
 
     // Send the email and report delivery honestly.
     let delivered = false;
@@ -121,14 +119,11 @@ export async function POST(req: NextRequest) {
     }
 
     if (!delivered) {
-      await db.auditLog.create({
-        data: {
-          userId: vu.id,
-          action: 'VENDOR_PASSWORD_RESET_EMAIL_FAILED',
-          module: 'vendor',
-          details: `Reset email delivery failed for ${vu.email}: ${mailNote.slice(0, 300)}`,
-        },
-      }).catch(() => null);
+      await writeAudit(db, {
+        userId: vu.id, actorEmail: vu.email,
+        action: 'VENDOR_PASSWORD_RESET_EMAIL_FAILED', module: 'vendor',
+        details: `Reset email delivery failed for ${vu.email}: ${mailNote.slice(0, 300)}`,
+      });
       return NextResponse.json({
         ok: true,
         delivered: false,

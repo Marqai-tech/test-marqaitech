@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import {
-  CHECK_STATUSES, CHECK_RESULTS, RESULTS_REQUIRING_REASON, BGV_WORKABLE_STATUSES,
-  VERIFICATION_METHODS, validateStructuredData, checkCompletionGaps, type CheckResult,
-} from '@/lib/bgv';
+import { CHECK_STATUSES, CHECK_RESULTS, RESULTS_REQUIRING_REASON, BGV_WORKABLE_STATUSES,
+  VERIFICATION_METHODS, validateStructuredData, checkCompletionGaps, type CheckResult, writeAudit } from '@/lib/bgv';
 
 const CORS = { 'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'PATCH, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers: CORS }); }
@@ -198,10 +196,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       );
     }
 
-    await db.auditLog.create({
-      data: { userId: vu.id, action: 'BGV_CHECK_SAVED', module: 'bgv',
-              details: `Check ${checkId} (${check.checkLabel || check.checkType}) on ${bgvReq.caseNumber || requestId}: status=${nextStatus}, result=${nextResult || '—'} (draft save)` },
-    }).catch(() => null);
+    await writeAudit(db, { userId: vu.id, actorEmail: vu.email, action: 'BGV_CHECK_SAVED', module: 'bgv',
+      details: `Check ${checkId} (${check.checkLabel || check.checkType}) on ${bgvReq.caseNumber || requestId}: status=${nextStatus}, result=${nextResult || '—'} (draft save)` });
 
     const fresh = await db.$queryRawUnsafe(`SELECT * FROM "BgvCheck" WHERE "id"=$1 LIMIT 1`, checkId).catch(() => []) as any[];
     return NextResponse.json({

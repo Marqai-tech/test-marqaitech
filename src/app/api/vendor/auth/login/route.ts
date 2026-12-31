@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { verifyPassword, createToken, authTokenCookieHeader } from '@/lib/auth';
+import { writeAudit } from '@/lib/bgv';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -94,14 +95,11 @@ export async function POST(req: NextRequest) {
     ).catch(() => 0);
 
     // Audit the vendor login
-    await db.auditLog.create({
-      data: {
-        userId: vu.id,
-        action: 'VENDOR_LOGIN',
-        module: 'vendor',
-        details: `Vendor ${vu.role} ${vu.email} logged in`,
-      },
-    }).catch(() => null);
+    await writeAudit(db, {
+      userId: vu.id, actorEmail: vu.email,
+      action: 'VENDOR_LOGIN', module: 'vendor',
+      details: `Vendor ${vu.role} ${vu.email} logged in`,
+    });
 
     const resBody = {
       message: 'Vendor login successful',

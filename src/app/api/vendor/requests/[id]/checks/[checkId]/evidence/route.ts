@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import {
-  ALLOWED_EVIDENCE_TYPES, EVIDENCE_MAX_BYTES, BGV_WORKABLE_STATUSES, BGV_TERMINAL_STATUSES,
-  evidenceRequirementsFor,
-} from '@/lib/bgv';
+import { ALLOWED_EVIDENCE_TYPES, EVIDENCE_MAX_BYTES, BGV_WORKABLE_STATUSES, BGV_TERMINAL_STATUSES,
+  evidenceRequirementsFor, writeAudit } from '@/lib/bgv';
 
 const CORS = { 'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers: CORS }); }
@@ -135,10 +133,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       evId, checkId, requestId, fileName, mimeType, approxBytes, dataBase64, evidenceType, vu.id,
     );
 
-    await db.auditLog.create({
-      data: { userId: vu.id, action: 'BGV_EVIDENCE_UPLOADED', module: 'bgv',
-              details: `Evidence ${fileName} (${approxBytes} bytes, type=${evidenceType}) uploaded for check ${checkId} on ${bgvReq.caseNumber || requestId}` },
-    }).catch(() => null);
+    await writeAudit(db, { userId: vu.id, actorEmail: vu.email, action: 'BGV_EVIDENCE_UPLOADED', module: 'bgv',
+      details: `Evidence ${fileName} (${approxBytes} bytes, type=${evidenceType}) uploaded for check ${checkId} on ${bgvReq.caseNumber || requestId}` });
 
     return NextResponse.json({
       message: `${evidenceSlot.label} uploaded.`,
@@ -191,10 +187,8 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
     );
     if (!del) return NextResponse.json({ error: 'Evidence file not found' }, { status: 404, headers: CORS });
 
-    await db.auditLog.create({
-      data: { userId: vu.id, action: 'BGV_EVIDENCE_DELETED', module: 'bgv',
-              details: `Evidence ${evidenceId} removed from check ${checkId} on ${bgvReq.caseNumber || requestId}` },
-    }).catch(() => null);
+    await writeAudit(db, { userId: vu.id, actorEmail: vu.email, action: 'BGV_EVIDENCE_DELETED', module: 'bgv',
+      details: `Evidence ${evidenceId} removed from check ${checkId} on ${bgvReq.caseNumber || requestId}` });
 
     return NextResponse.json({ message: 'Evidence file removed.' }, { headers: CORS });
   } catch (error) {

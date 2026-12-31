@@ -1,9 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import {
-  generateInviteToken, inviteExpiry, resolveBaseUrl, inviteLink, notifyBgvEvent, INVITE_TTL_DAYS,
-} from '@/lib/bgv';
+import { generateInviteToken, inviteExpiry, resolveBaseUrl, inviteLink, notifyBgvEvent, INVITE_TTL_DAYS, writeAudit } from '@/lib/bgv';
 
 const CORS = { 'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'GET, PATCH, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers: CORS }); }
@@ -77,7 +75,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
           `UPDATE "VendorUser" SET "inviteStatus"='revoked',"inviteToken"=NULL,"inviteTokenHash"=NULL,"inviteExpiresAt"=NULL,"updatedAt"=NOW() WHERE "id"=$1`,
           userId,
         );
-        await db.auditLog.create({ data: { userId: auth.userId, action: 'VENDOR_INVITE_REVOKED', module: 'vendor', details: `Cancelled pending invitation for ${target.email}` } }).catch(() => null);
+        await writeAudit(db, { userId: auth.userId, actorEmail: auth.email, action: 'VENDOR_INVITE_REVOKED', module: 'vendor', details: `Cancelled pending invitation for ${target.email}` });
         return NextResponse.json({ message: 'Invitation cancelled — the link will no longer work.', email: target.email }, { headers: CORS });
       }
       case 'disable': {
@@ -103,10 +101,8 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
             c.id,
           ).catch(() => 0);
         }
-        await db.auditLog.create({
-          data: { userId: auth.userId, action: 'VENDOR_USER_DISABLED', module: 'vendor',
-                  details: `Disabled vendor user ${target.email}; ${openCases.length} open case(s) returned to the unassigned queue` },
-        }).catch(() => null);
+        await writeAudit(db, { userId: auth.userId, actorEmail: auth.email, action: 'VENDOR_USER_DISABLED', module: 'vendor',
+          details: `Disabled vendor user ${target.email}; ${openCases.length} open case(s) returned to the unassigned queue` });
         // Inform vendor admins + HR? Record notification for the disabled user's cases.
         return NextResponse.json({
           message: `${target.name} disabled. ${openCases.length} open case(s) moved back to Unassigned.`,

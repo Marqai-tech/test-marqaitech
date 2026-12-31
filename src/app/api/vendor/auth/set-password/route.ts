@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { hashPassword } from '@/lib/auth';
 import { sha256, INVITE_TTL_DAYS } from '@/lib/bgv';
+import { writeAudit } from '@/lib/bgv';
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
@@ -104,9 +105,11 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await db.auditLog.create({
-      data: { userId: vu.id, action: 'VENDOR_USER_ACTIVATED', module: 'vendor', details: `Vendor ${vu.role} ${vu.email} activated their account` },
-    }).catch(() => null);
+    await writeAudit(db, {
+      userId: vu.id, actorEmail: vu.email,
+      action: 'VENDOR_USER_ACTIVATED', module: 'vendor',
+      details: `Vendor ${vu.role} ${vu.email} activated their account`,
+    });
 
     // Notify vendor admins (in-portal awareness that a member is available).
     try {

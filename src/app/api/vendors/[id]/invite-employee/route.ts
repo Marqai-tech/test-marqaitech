@@ -1,10 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
-import {
-  generateInviteToken, inviteExpiry, resolveBaseUrl, inviteLink,
-  notifyBgvEvent, INVITE_TTL_DAYS,
-} from '@/lib/bgv';
+import { generateInviteToken, inviteExpiry, resolveBaseUrl, inviteLink,
+  notifyBgvEvent, INVITE_TTL_DAYS, writeAudit } from '@/lib/bgv';
 
 const CORS = { 'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers: CORS }); }
@@ -101,7 +99,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         subject: `Your invitation link: ${vendor.name} BGV team`,
         html: inviteHtml(vendor.name, name, link, INVITE_TTL_DAYS, baseUrl, true),
       });
-      await db.auditLog.create({ data: { userId: auth.userId, action: 'VENDOR_EMPLOYEE_INVITE_RESENT', module: 'vendor', details: `Re-invited ${email} to ${vendor.name}` } }).catch(() => null);
+      await writeAudit(db, { userId: auth.userId, actorEmail: auth.email, action: 'VENDOR_EMPLOYEE_INVITE_RESENT', module: 'vendor', details: `Re-invited ${email} to ${vendor.name}` });
       // setPasswordUrl: when email delivery fails (DNS/SMTP misconfig), HR can
       // still copy this single-use activation link and hand it over manually.
       return NextResponse.json({ message: 'Invitation re-sent — a new activation link was queued.', vendorUserId: eu.id, email, setPasswordUrl: link }, { headers: CORS });
@@ -126,7 +124,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       html: inviteHtml(vendor.name, name, link, INVITE_TTL_DAYS, baseUrl, true),
     });
 
-    await db.auditLog.create({ data: { userId: auth.userId, action: 'VENDOR_EMPLOYEE_INVITED', module: 'vendor', details: `Invited ${email} as vendor_employee under ${vendor.name}` } }).catch(() => null);
+    await writeAudit(db, { userId: auth.userId, actorEmail: auth.email, action: 'VENDOR_EMPLOYEE_INVITED', module: 'vendor', details: `Invited ${email} as vendor_employee under ${vendor.name}` });
     // setPasswordUrl: hand over manually when the activation email cannot be
     // delivered (e.g. DNS config problems) — the invite still works exactly
     // the same, the link just reaches the employee out-of-band.
