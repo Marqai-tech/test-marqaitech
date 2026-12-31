@@ -281,24 +281,10 @@ export default function DashboardLayout({
   }, [user?.role, pathname, searchParams, router, isLoading]);
 
   // ─── BGV view-only guard (2026-12) ───
-  // An employee whose background verification is still in process may open
-  // ONLY the Leave and Attendance modules; every other route redirects to
-  // Leave. Full access unlocks automatically once BGV is approved & passed.
-  // BUG-BGV-005 (QA E2E 2026-12-31): permissionsLoaded was read but NOT in
-  // the dependency array — the flag arrives from /api/rbac/my-permissions
-  // AFTER the user is set, so the effect ran once while permissionsLoaded
-  // was still false, returned early and never re-ran. Result: the restricted
-  // employee stayed on /dashboard (and any other module route) forever.
-  useEffect(() => {
-    if (isLoading || !permissionsLoaded || !user?.role || !pathname) return;
-    if (user?.employee?.bgvAccessRestricted !== true) return;
-    const allowed =
-      pathname === '/leave' || pathname.startsWith('/leave/') ||
-      pathname === '/attendance' || pathname.startsWith('/attendance/');
-    if (!allowed) {
-      router.replace('/leave');
-    }
-  }, [user, pathname, router, isLoading, permissionsLoaded]);
+  // MOVED below to sit after the `permissionsLoaded` selector — the effect's
+  // dependency array is evaluated during render, so referencing the selector
+  // const before its declaration crashed the whole dashboard layout with
+  // "Cannot access 'ec' before initialization" (BUG-BGV-005a, QA E2E 2026-12-31).
 
   // ─── Profile completion gate (bulk import onboarding) ───
   // Accounts created by the Employees Bulk Import start with
@@ -393,6 +379,29 @@ export default function DashboardLayout({
   // hold the decision (avoids false denies on first paint).
   const rbacPermissions = useAuthStore((s) => s.permissions);
   const permissionsLoaded = useAuthStore((s) => s.permissionsLoaded);
+
+  // ─── BGV view-only guard (2026-12) ───
+  // An employee whose background verification is still in process may open
+  // ONLY the Leave and Attendance modules; every other route redirects to
+  // Leave. Full access unlocks automatically once BGV is approved & passed.
+  // BUG-BGV-005 (QA E2E 2026-12-31): the original effect read
+  // permissionsLoaded without depending on it — permissions finish loading
+  // AFTER the user is set, so the effect ran once while permissionsLoaded
+  // was still false, returned early and never re-ran. The restricted
+  // employee therefore stayed on /dashboard and could keep navigating.
+  // Both problems fixed: effect sits after the selector, permissionsLoaded
+  // is in the deps.
+  useEffect(() => {
+    if (isLoading || !permissionsLoaded || !user?.role || !pathname) return;
+    if (user?.employee?.bgvAccessRestricted !== true) return;
+    const allowed =
+      pathname === '/leave' || pathname.startsWith('/leave/') ||
+      pathname === '/attendance' || pathname.startsWith('/attendance/');
+    if (!allowed) {
+      router.replace('/leave');
+    }
+  }, [user, pathname, router, isLoading, permissionsLoaded]);
+
   const [recruitmentTabDenied, setRecruitmentTabDenied] = useState<{ tabKey: string; action?: string } | null>(null);
   useEffect(() => {
     if (isLoading || !user?.role || !pathname) return;
