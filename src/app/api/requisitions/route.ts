@@ -814,7 +814,9 @@ export async function POST(request: Request) {
               Priority: String(displayRows[0]?.priority || priority || 'medium'),
               Budget: String(displayRows[0]?.salaryBudget || salaryBudget || '—'),
               // legacy var kept in sync so any older custom template still renders
-              Requisition_Title: `${jobTitle} (${requisitionId})`,
+              Requisition_Title: (jobTitle && jobTitle !== requisitionId)
+                ? `${jobTitle} (${requisitionId})`
+                : String(requisitionId),
             },
             entity: { type: 'requisition', id: requisition.id, link: `/requisitions` },
             origin: request.headers.get('origin') || undefined,

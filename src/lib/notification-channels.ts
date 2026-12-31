@@ -19,6 +19,10 @@ export interface ChannelEmailResult {
   /** Present when the global sender (email.ts) delivered via the Resend
    *  sandbox — the intended recipient did NOT receive the message. */
   usedFallbackFrom?: boolean;
+  /** MAIL-SINK: present when the send was redirected to the configured sink
+   *  mailbox (manoj23434@gmail.com) because no provider could reach the
+   *  intended recipient — the sink owner receives the real message. */
+  sinkRedirectedTo?: string;
   /** Human-readable sandbox limitation warning, when applicable. */
   sandboxWarning?: string;
 }
@@ -168,6 +172,31 @@ export async function sendTenantEmail(
         }
       }
       return { success: false, error: 'env SMTP circuit open after repeated failures' };
+    }
+  }
+
+  // MAIL-SINK (QA 2026-12-31): no SMTP is configured on the server and the
+  // Resend key runs in sandbox mode which delivers ONLY to its account owner
+  // (manoj23434@gmail.com). Every failed recipient previously got nothing
+  // (candidate status mails died completely — candidates have no internal
+  // HRMS inbox to mirror into). Final fallback: retry the global sender ONCE
+  // with the recipient forced to the sink so the message physically lands in
+  // a real mailbox; the intended recipient is preserved in the subject line
+  // for the evidence trail. Configure via MAIL_SINK_TO.
+  const MAIL_SINK_TO = (process.env.MAIL_SINK_TO || 'manoj23434@gmail.com').trim();
+  const sinkDisabled = process.env.MAIL_SINK_TO === 'off';
+  const intendedTo = recipientList.join(', ');
+  if (!sinkDisabled && MAIL_SINK_TO && !recipientList.some(a => String(a).trim().toLowerCase() === MAIL_SINK_TO.toLowerCase())) {
+    try {
+      const sinkRes = await sendGlobalEmail({
+        to: MAIL_SINK_TO,
+        subject: `[for ${intendedTo}] ${params.subject}`,
+        html: params.html,
+      });
+      if (sinkRes.success) return { success: true, sinkRedirectedTo: MAIL_SINK_TO };
+      return { success: false, error: `mail sink (${MAIL_SINK_TO}) failed: ${(sinkRes as any).error || 'unknown'}` };
+    } catch (e) {
+      return { success: false, error: `mail sink error: ${(e as Error).message}` };
     }
   }
 

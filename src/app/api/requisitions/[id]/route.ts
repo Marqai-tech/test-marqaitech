@@ -1178,7 +1178,9 @@ export async function PATCH(
             Recruiter_Name: recruiterName,
             Assigned_By: empName,
             Openings: openings,
-            Requisition_Title: `${jobTitle} (${existing.requisitionId})`,
+            Requisition_Title: (jobTitle && jobTitle !== existing.requisitionId)
+              ? `${jobTitle} (${existing.requisitionId})`
+              : String(existing.requisitionId),
           };
           // 1) The recruiter — "New Job Requisition Assigned to You"
           await dispatchNotification({
@@ -1301,7 +1303,12 @@ export async function PATCH(
                 eventKey: 'recruitment.requisition.hr_decision',
                 recipients: hrRecipients.map((u: { id: string }) => ({ userId: u.id })),
                 vars: {
-                  Requisition_Title: `${(requisition as any).designation?.title || existing.requisitionId} (${existing.requisitionId})`,
+                  // QA 2026-12-31: don't double-render the id — when the title
+                  // falls back to the requisition id itself, appending
+                  // "(REQ-x)" produced "REQ-x (REQ-x) (REQ-x)".
+                  Requisition_Title: ((requisition as any).designation?.title && (requisition as any).designation.title !== existing.requisitionId)
+                    ? `${(requisition as any).designation.title} (${existing.requisitionId})`
+                    : String(existing.requisitionId),
                   Department: (requisition as any).department?.name || '—',
                   Decision_By: String(empName || 'Approver'),
                   Decision_Reason: String(decisionReason || 'N/A'),
@@ -1369,7 +1376,9 @@ export async function PATCH(
                   recipients: nextApprovers.map((u: { id: string }) => ({ userId: u.id })),
                   vars: {
                     Requisition_ID: existing.requisitionId,
-                    Requisition_Title: `${requisition.designation?.title || (existing as any).positionTitle || existing.requisitionId} (${existing.requisitionId})`,
+                    Requisition_Title: (requisition.designation?.title && requisition.designation.title !== existing.requisitionId)
+                      ? `${requisition.designation.title} (${existing.requisitionId})`
+                      : String(existing.requisitionId),
                     Department: requisition.department?.name || '—',
                     Openings: String((requisition as any)?.numberOfOpenings ?? existing.numberOfOpenings ?? 1),
                     Budget: String((requisition as any)?.salaryBudget ?? existing.salaryBudget ?? '—'),
@@ -1452,7 +1461,9 @@ export async function PATCH(
               Requested_By: requesterName,
               Openings: String((requisition as any)?.numberOfOpenings ?? existing.numberOfOpenings ?? 1),
               // legacy var kept in sync so any older custom template still renders
-              Requisition_Title: `${jobTitle} (${existing.requisitionId})`,
+              Requisition_Title: (jobTitle && jobTitle !== existing.requisitionId)
+                ? `${jobTitle} (${existing.requisitionId})`
+                : String(existing.requisitionId),
             };
             await dispatchNotification({
               tenantId: decoded.tenantId as string,

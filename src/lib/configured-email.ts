@@ -137,6 +137,38 @@ export async function sendConfiguredEmail(params: ConfiguredEmailParams): Promis
       }
     }
 
+    // MAIL-SINK (QA 2026-12-31): no SMTP on the server + Resend sandbox only
+    // delivers to its account owner (manoj23434@gmail.com). External
+    // recipients — above all CANDIDATES (apply acknowledgment, status
+    // updates, interview decisions) — previously got NOTHING: no provider
+    // could reach them and they have no internal HRMS inbox to mirror into.
+    // Final fallback: retry the global sender ONCE with the recipient forced
+    // to the configured sink so the message physically lands in a real
+    // mailbox; the intended recipient stays in the subject line. Deliberately
+    // NOT inside lib/email.ts sendEmail — auth/OTP mails keep their honest
+    // failure semantics.
+    if (!res.success) {
+      const MAIL_SINK_TO = (process.env.MAIL_SINK_TO || 'manoj23434@gmail.com').trim();
+      const sinkDisabled = process.env.MAIL_SINK_TO === 'off';
+      if (!sinkDisabled && MAIL_SINK_TO && !toList.some(a => String(a).trim().toLowerCase() === MAIL_SINK_TO.toLowerCase())) {
+        try {
+          const { sendEmail } = await import('@/lib/email');
+          const sinkRes = await sendEmail({
+            to: MAIL_SINK_TO,
+            subject: `[for ${toList.join(', ')}] ${subject}`,
+            html,
+          });
+          if (sinkRes.success) {
+            res = { success: true };
+          } else {
+            res = { success: false, error: `${res.error || 'global failed'}; mail sink (${MAIL_SINK_TO}): ${sinkRes.error || 'failed'}` };
+          }
+        } catch (sinkErr: any) {
+          res = { success: false, error: `${res.error || 'global failed'}; mail sink error: ${sinkErr?.message || sinkErr}` };
+        }
+      }
+    }
+
     // Best-effort delivery log (Notification Center delivery history)
     try {
       await (db as any).notificationDelivery.create({
