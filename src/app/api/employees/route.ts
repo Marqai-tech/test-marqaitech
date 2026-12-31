@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb, getDbForTenant } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders } from '@/lib/auth';
+import { ensureDisplayPasswordColumn, storeDisplayPassword } from '@/lib/display-password';
 import { getDataScope } from '@/lib/roleAccess';
 import { resolveCompanyScope } from '@/lib/companyScope';
 import { checkTenantStatusOrBlock } from '@/lib/tenant-guard';
@@ -2496,12 +2497,21 @@ export async function POST(request: Request) {
         return typedPassword || (empRules ? generatePolicyPassword(empRules.loginSecurity) : generateRandomPassword());
       };
 
+      // Directory "view password" — make sure the plaintext mirror column
+      // exists in both databases before the login-account paths below write
+      // it (idempotent, non-fatal; the credentials routes do the same).
+      await ensureDisplayPasswordColumn(db).catch(() => null);
+      try { await ensureDisplayPasswordColumn(getPlatformDb()); } catch { /* best-effort */ }
+
       // ─── Create or update User account (BUG_550 role → RBAC key) ───
       // FIX (login bug): `auth` was referenced here but NEVER declared →
       // ReferenceError at runtime → caught as "non-fatal" → the User account
       // was never created → the employee could NEVER log in with the
       // credentials shown to HR. Use the decoded JWT values instead.
-      const ensureLoginAccount = async (hashedPwd: string): Promise<{ userAccount: { id: string } | null; userCreateError: string | null }> => {
+      // `plainPassword` — the temporary password the invite/auto-create path
+      // issues for this account; mirrored into User.displayPassword so the
+      // Directory can show/copy the exact working password.
+      const ensureLoginAccount = async (hashedPwd: string, plainPassword?: string | null): Promise<{ userAccount: { id: string } | null; userCreateError: string | null }> => {
         let userAccount: { id: string } | null = null;
         let userCreateError: string | null = null;
         try {
@@ -2598,6 +2608,12 @@ export async function POST(request: Request) {
           }
           // Link user to employee
           if (userAccount) {
+            // Directory "view password" — mirror the plaintext so HR can see /
+            // copy the exact password this account logs in with. Both password
+            // paths (invite + auto-create) flow through here.
+            if (plainPassword) {
+              await storeDisplayPassword(db, getPlatformDb(), userAccount.id, plainPassword, loginEmail).catch(() => null);
+            }
             await db.employee.update({
               where: { id: employee.id },
               data: { userId: userAccount.id },
@@ -2627,7 +2643,7 @@ export async function POST(request: Request) {
           const tempPassword = (await issueTempPassword(true)) as string;
           const hashedPwd = await hashPasswordFast(tempPassword);
 
-          const { userAccount, userCreateError } = await ensureLoginAccount(hashedPwd);
+          const { userAccount, userCreateError } = await ensureLoginAccount(hashedPwd, tempPassword);
 
           // If the User account could not be created, DO NOT pretend the
           // credentials work. Fail the invitation with a clear reason so HR
@@ -2900,7 +2916,7 @@ export async function POST(request: Request) {
           const tempPassword = await issueTempPassword(false);
           if (tempPassword) {
             const hashedPwd = await hashPasswordFast(tempPassword);
-            const { userAccount, userCreateError } = await ensureLoginAccount(hashedPwd);
+            const { userAccount, userCreateError } = await ensureLoginAccount(hashedPwd, tempPassword);
             if (userAccount) {
               invitationResult = {
                 username,

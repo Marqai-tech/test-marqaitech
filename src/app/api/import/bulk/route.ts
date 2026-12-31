@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import * as xlsx from 'xlsx';
-import { getDb } from '@/lib/tenant-db';
+import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders, hashPassword } from '@/lib/auth';
+import { storeDisplayPassword } from '@/lib/display-password';
 import { getEmpModuleRules, bulkImportGuard, bulkOpConfig, probationForType, nextEmployeeCode, generatePolicyPassword, type CodeGenResult } from '@/lib/employee-module-rules';
 import { generateEmployeeId } from '@/lib/employee-id-format';
 import { dispatchEmployeeInvitation } from '@/lib/invitation-sender';
@@ -1643,6 +1644,11 @@ async function upsertEmployee(
         },
       });
       userIdForEmployee = newUser.id;
+
+      // Directory "view password" — mirror the plaintext password so the
+      // Directory shows the exact credential this imported account logs in
+      // with (the credentials block below already hands it to the importer).
+      await storeDisplayPassword(db, getPlatformDb(), newUser.id, randomPassword, empEmail).catch(() => null);
 
       // The credentials are returned to the importing admin even when the
       // invitation email fails — they can always be handed over manually.

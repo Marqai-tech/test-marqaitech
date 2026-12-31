@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { verifyToken, getTokenFromHeaders, hashPassword } from '@/lib/auth';
+import { storeDisplayPassword } from '@/lib/display-password';
 
 function corsHeaders() {
   return {
@@ -88,6 +89,12 @@ export async function POST(req: NextRequest) {
             status: 'invited',
           },
         });
+
+        // Directory "view password" — mirror the PLAINTEXT ('Welcome@123') so
+        // the Directory shows the password that actually works at login.
+        // tempPassword above holds the bcrypt HASH — mirroring that would show
+        // an unusable value in the Directory.
+        await storeDisplayPassword(db, getPlatformDb(), user.id, 'Welcome@123', trimmedEmail).catch(() => null);
 
         results.push({ email: trimmedEmail, success: true, userId: user.id });
       } catch (err) {

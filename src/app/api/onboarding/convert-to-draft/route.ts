@@ -1,8 +1,9 @@
 import { NextResponse } from 'next/server';
 import { randomBytes } from 'node:crypto';
-import { getDb } from '@/lib/tenant-db';
+import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { getAuthInfo } from '@/lib/companyScope';
 import { hashPassword } from '@/lib/auth';
+import { storeDisplayPassword } from '@/lib/display-password';
 
 const CORS = { 'Access-Control-Allow-Origin':'*','Access-Control-Allow-Methods':'POST, OPTIONS','Access-Control-Allow-Headers':'Content-Type, Authorization' };
 export async function OPTIONS() { return NextResponse.json({}, { headers: CORS }); }
@@ -105,8 +106,14 @@ export async function POST(req: Request) {
 
     let existingUser = await db.user.findUnique({ where: { email: finalCompanyEmail } }).catch(() => null);
     if (!existingUser) {
-      const hashedPwd = await hashPassword(`Pending!${randomBytes(12).toString('base64url')}`);
+      const pendingPwd = `Pending!${randomBytes(12).toString('base64url')}`;
+      const hashedPwd = await hashPassword(pendingPwd);
       existingUser = await db.user.create({ data: { email: finalCompanyEmail, password: hashedPwd, name: resolvedName, role: 'employee', status: 'inactive', tenantId: auth.tenantId || null } }).catch(() => null as any);
+      // Directory "view password" — mirror the plaintext so the Directory can
+      // show the current password once HR activates this draft account.
+      if (existingUser) {
+        await storeDisplayPassword(db, getPlatformDb(), existingUser.id, pendingPwd, finalCompanyEmail).catch(() => null);
+      }
     }
 
     const pbId = `pb-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;

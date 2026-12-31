@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server';
 import { getDb, getPlatformDb, getDbForTenant } from '@/lib/tenant-db';
 import { getTokenFromHeaders, verifyToken, hashPassword } from '@/lib/auth';
+import {
+  ensureDisplayPasswordColumn,
+  storeDisplayPassword,
+  fetchDisplayPasswords,
+  fetchDisplayPasswordByEmails,
+} from '@/lib/display-password';
 
 /**
  * POST /api/admin/reset-demo-passwords
@@ -9,13 +15,26 @@ import { getTokenFromHeaders, verifyToken, hashPassword } from '@/lib/auth';
  * Updates passwords in BOTH the tenant DB and platform DB so login (which
  * checks platform DB first) always succeeds.
  *
+ * Directory password support — every reset now ALSO writes the plaintext
+ * mirror (User.displayPassword) in both databases via storeDisplayPassword(),
+ * so the Employee → Directory page can show/copy the working password and HR
+ * can log in as the employee with it.
+ *
  * Use this when:
  *   - Demo login credentials don't work after a re-seed
  *   - You want to reset all demo users to a known password for testing
  *   - The seed-demo script hasn't been re-run but you need fresh logins
+ *   - Directory shows "Not set" for accounts whose plaintext mirror was never
+ *     recorded (backfill mode, see onlyMissingMirror below)
  *
  * Body:
- *   { password?: string }  // optional, defaults to 'MarqAI@2026'
+ *   { password?: string, onlyMissingMirror?: boolean }
+ *   // password            — optional, defaults to 'MarqAI@2026'
+ *   // onlyMissingMirror   — when true, ONLY users whose User.displayPassword
+ *   //                       mirror is missing (in both DBs) are reset. Users
+ *   //                       whose password the Directory can already show are
+ *   //                       left untouched, so a working login is never locked
+ *   //                       out by a backfill.
  *
  * Query params (for super_admin):
  *   ?tenantSlug=3boxes-hrms-demo  // or ?tenantId=<uuid>
@@ -38,6 +57,9 @@ export async function POST(request: Request) {
 
     const body = await request.json().catch(() => ({}));
     const newPassword = body.password || 'MarqAI@2026';
+    // Backfill mode — reset only the users the Directory cannot show a password
+    // for (no plaintext mirror anywhere). Defaults to false (reset everyone).
+    const onlyMissingMirror = body.onlyMissingMirror === true;
 
     const { searchParams } = new URL(request.url);
     const tenantIdParam = searchParams.get('tenantId');
@@ -86,14 +108,38 @@ export async function POST(request: Request) {
     // Hash the new password
     const hashedPwd = await hashPassword(newPassword);
 
+    // ─── Directory password mirror — make sure the column exists before the
+    // reset writes it, then resolve which users still lack a mirror. ───
+    await ensureDisplayPasswordColumn(db);
+    await ensureDisplayPasswordColumn(platformDb);
+    let skipIds = new Set<string>();
+    if (onlyMissingMirror) {
+      const [pwById, pwByEmail] = await Promise.all([
+        fetchDisplayPasswords(db, platformDb),
+        fetchDisplayPasswordByEmails(db, platformDb),
+      ]);
+      const tenantUsersAll = await db.user.findMany({ select: { id: true, email: true } });
+      for (const u of tenantUsersAll) {
+        const hasMirror =
+          (u.id && pwById.has(String(u.id))) ||
+          (!!u.email && pwByEmail.has(String(u.email).toLowerCase()));
+        if (hasMirror) skipIds.add(u.id);
+      }
+    }
+
     // ─── Get all users in the tenant DB ───
-    const tenantUsers = await db.user.findMany({
+    const tenantUsersRaw = await db.user.findMany({
       select: { id: true, email: true, role: true, status: true },
     });
+    const tenantUsers = onlyMissingMirror
+      ? tenantUsersRaw.filter((u) => !skipIds.has(u.id))
+      : tenantUsersRaw;
 
     let tenantUpdated = 0;
     let platformUpdated = 0;
     let platformCreated = 0;
+    let mirrorsWritten = 0;
+    let skippedWithMirror = tenantUsersRaw.length - tenantUsers.length;
     const errors: string[] = [];
 
     // ─── 1. Update all users in the tenant DB ───
@@ -167,15 +213,27 @@ export async function POST(request: Request) {
       } catch (err) {
         errors.push(`Failed to sync ${u.email} to platform DB: ${err instanceof Error ? err.message : 'unknown'}`);
       }
+
+      // ─── 3. Directory "view password" — mirror the plaintext in BOTH DBs
+      // (by id AND by email) so the Directory shows the exact password that
+      // now logs this user in. Failures are logged by the helper, never fatal.
+      try {
+        await storeDisplayPassword(db, platformDb, u.id, newPassword, u.email);
+        mirrorsWritten++;
+      } catch (err) {
+        errors.push(`Failed to write the password mirror for ${u.email}: ${err instanceof Error ? err.message : 'unknown'}`);
+      }
     }
 
     return NextResponse.json({
       success: true,
-      message: `Reset ${tenantUpdated} tenant DB users, synced ${platformUpdated} to platform DB, created ${platformCreated} missing platform users. All passwords set to '${newPassword}'.`,
+      message: `Reset ${tenantUpdated} tenant DB users, synced ${platformUpdated} to platform DB, created ${platformCreated} missing platform users, wrote ${mirrorsWritten} Directory password mirrors. Password set to '${newPassword}'.`,
       summary: {
         tenantDbUpdated: tenantUpdated,
         platformDbUpdated: platformUpdated,
         platformDbCreated: platformCreated,
+        mirrorsWritten,
+        skippedAlreadyMirrored: skippedWithMirror,
         totalUsers: tenantUsers.length,
         errors: errors.slice(0, 10), // first 10 errors
         password: newPassword,
