@@ -57,6 +57,15 @@ export default function ModulesPage() {
     return Array.from(new Set([userRole, migrated])).filter(Boolean);
   }, [userRole]);
 
+  // BUG-BGV-005 (QA E2E 2026-12-31): the module picker ignored the BGV
+  // restriction — a BGV-pending employee saw all 12 modules here and could
+  // click into Payroll etc. (the layout guard bounced them back afterwards,
+  // but the picker still advertised the modules). Mirrors the layout's
+  // filteredSections rule: keep ONLY Leave & Attendance (view routes).
+  const bgvRestricted = user?.employee?.bgvAccessRestricted === true;
+  const BGV_ALLOWED_KEYS = new Set(['leave', 'attendance']);
+  const BGV_DENIED_HREFS = ['/leave/apply', '/attendance/regularize', '/attendance/wfh', '/attendance/permission', '/attendance/gatepass', '/attendance/overtime', '/attendance/apply-by-hr'];
+
   const filteredGroups: ModuleGroup[] = useMemo(() => {
     return MODULE_GROUPS.map(group => ({
       ...group,
@@ -65,6 +74,11 @@ export default function ModulesPage() {
         .map(section => ({
           ...section,
           items: section.items.filter(item => {
+            // 0. BGV restriction — only Leave & Attendance survive, view-only
+            if (bgvRestricted) {
+              if (!item.moduleKey || !BGV_ALLOWED_KEYS.has(item.moduleKey)) return false;
+              if (BGV_DENIED_HREFS.some((p) => (item.href || '').split('?')[0].startsWith(p))) return false;
+            }
             if (item.moduleKey && !canRoleAccessModule(userRole, item.moduleKey)) {
               // Interviewer toggle: a flagged employee (User.isInterviewer)
               // keeps exactly one Talent Acquisition card — My Interviews.
@@ -88,7 +102,7 @@ export default function ModulesPage() {
         }))
         .filter(section => section.items.length > 0),
     })).filter(group => group.sections.length > 0);
-  }, [userRole, tenantSlug, effectiveRoles, enabledModules, user]);
+  }, [userRole, tenantSlug, effectiveRoles, enabledModules, user, bgvRestricted]);
 
   const searchFilteredGroups = useMemo(() => {
     if (!searchQuery.trim()) return filteredGroups;

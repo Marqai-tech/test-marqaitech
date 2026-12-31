@@ -284,6 +284,11 @@ export default function DashboardLayout({
   // An employee whose background verification is still in process may open
   // ONLY the Leave and Attendance modules; every other route redirects to
   // Leave. Full access unlocks automatically once BGV is approved & passed.
+  // BUG-BGV-005 (QA E2E 2026-12-31): permissionsLoaded was read but NOT in
+  // the dependency array — the flag arrives from /api/rbac/my-permissions
+  // AFTER the user is set, so the effect ran once while permissionsLoaded
+  // was still false, returned early and never re-ran. Result: the restricted
+  // employee stayed on /dashboard (and any other module route) forever.
   useEffect(() => {
     if (isLoading || !permissionsLoaded || !user?.role || !pathname) return;
     if (user?.employee?.bgvAccessRestricted !== true) return;
@@ -293,7 +298,7 @@ export default function DashboardLayout({
     if (!allowed) {
       router.replace('/leave');
     }
-  }, [user, pathname, router, isLoading]);
+  }, [user, pathname, router, isLoading, permissionsLoaded]);
 
   // ─── Profile completion gate (bulk import onboarding) ───
   // Accounts created by the Employees Bulk Import start with
