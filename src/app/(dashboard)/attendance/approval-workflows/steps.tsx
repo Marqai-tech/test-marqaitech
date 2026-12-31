@@ -812,6 +812,9 @@ export function StepSla(p: AwStepProps) {
               type="number"
               min={1}
               max={168}
+              /* BUG_056: whole numbers only — the stepper moves in 1-hour
+               * steps (typing 2.5 is still caught by validation). */
+              step={1}
               value={draft.sla.slaHours}
               onChange={(e) => {
                 /* BUG_055: remove leading zeros as the value is entered —

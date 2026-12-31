@@ -909,6 +909,28 @@ test("BUG_055: leading zeros are stripped from the SLA input as it is entered", 
   assert.equal(normalizeSlaHoursInput(""), "");
 });
 
+test("BUG_056: every invalid SLA value shows the message — 169, -5, 2.5, abc, blank", () => {
+  const d = createDefaultApprovalDraft();
+  /* the QA's exact try-list: out of range, negative, fractional, bad text
+   * (a number input yields "" → 0) and blank (0) — all show the message. */
+  for (const [value, label] of [
+    [169, "169"],
+    [-5, "-5"],
+    [2.5, "2.5"],
+    [0, "abc / blank (0)"],
+  ] as [number, string][]) {
+    d.sla.slaHours = value;
+    const r = validateStep("sla", d);
+    assert.equal(r.ok, false, `${label} must not be accepted`);
+    assert.equal(r.errors["sla.slaHours"], "Enter hours between 1 and 168", label);
+  }
+  /* whole numbers inside 1..168 stay accepted (boundaries included) */
+  for (const value of [1, 12, 168]) {
+    d.sla.slaHours = value;
+    assert.equal(validateStep("sla", d).ok, true, `${value} must stay accepted`);
+  }
+});
+
 /* ─────────────────── BUG_052: proxy edit form rules ─────────────────── */
 
 test("BUG_052: an edit that keeps the row's original start stays valid", () => {

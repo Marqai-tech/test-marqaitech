@@ -586,8 +586,15 @@ export function validateStep(stepKey: string, d: ApprovalWorkflowDraft): { ok: b
 
   if (stepKey === "sla") {
     /* BUG_054: the exact QA message — shown under the SLA field (Next is
-     * disabled while the value is invalid, and now the reason is visible). */
-    if (intFail(d.sla.slaHours) || d.sla.slaHours < 1 || d.sla.slaHours > 168) {
+     * disabled while the value is invalid, and now the reason is visible).
+     * BUG_056: only 1..168 WHOLE numbers are accepted — a fractional value
+     * (2.5) shows the same message instead of passing silently. */
+    if (
+      intFail(d.sla.slaHours) ||
+      !Number.isInteger(Number(d.sla.slaHours)) ||
+      d.sla.slaHours < 1 ||
+      d.sla.slaHours > 168
+    ) {
       fail("sla.slaHours", "Enter hours between 1 and 168");
     }
   }
