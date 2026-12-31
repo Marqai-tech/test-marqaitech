@@ -13,6 +13,8 @@
  */
 
 import type { PrismaClient } from '@/generated/prisma/client'
+import { summarizeInvitationDelivery } from '@/lib/invitation-delivery'
+import type { InvitationDeliveryCode } from '@/lib/invitation-delivery'
 
 /** The tenant PrismaClient — callers pass the client from getDb(req) directly. */
 type Db = PrismaClient
@@ -24,6 +26,9 @@ export interface InvitationSendResult {
   /** Email went out via the Resend sandbox sender — recipient did NOT get it. */
   usedFallbackFrom: boolean;
   sandboxWarning?: string;
+  /** Stable reason code + short user-facing note for the UI (never "sent" unless delivered). */
+  deliveryCode?: InvitationDeliveryCode;
+  deliveryNote?: string;
 }
 
 export async function sendInvitationEmail(
@@ -82,6 +87,11 @@ export async function sendInvitationEmail(
       out.emailError = out.emailError || (altErr instanceof Error ? altErr.message : 'Email delivery failed');
     }
   }
+  // Honest, classified reason for the UI ("No email provider configured",
+  // "Resend sandbox — recipient did not receive it", provider error …).
+  const summary = summarizeInvitationDelivery(out);
+  out.deliveryCode = summary.code;
+  out.deliveryNote = summary.note;
   return out;
 }
 
@@ -178,6 +188,9 @@ export interface EmployeeInvitationResult {
   usedFallbackFrom: boolean;
   lifecycleMoved: boolean;
   lifecycleError?: string;
+  /** Classified delivery reason + user-facing note (see invitation-delivery.ts). */
+  deliveryCode?: InvitationDeliveryCode;
+  deliveryNote?: string;
   /** credentialsStatus written on the Employee row: 'invited' on delivery,
    *  'invite_failed' when the email did NOT go out (BUG_483). */
   credentialsStatus?: string;
@@ -334,7 +347,7 @@ export async function dispatchEmployeeInvitation(o: EmployeeInvitationDispatch):
       }).catch(() => { /* non-fatal */ });
     }
 
-    return { ok: delivery.emailSent, token, expiresAt, onboardingLink, emailSent: delivery.emailSent, emailError: delivery.emailError, deliveryError: delivery.emailError, usedFallbackFrom: delivery.usedFallbackFrom, lifecycleMoved, lifecycleError, credentialsStatus };
+    return { ok: delivery.emailSent, token, expiresAt, onboardingLink, emailSent: delivery.emailSent, emailError: delivery.emailError, deliveryError: delivery.emailError, usedFallbackFrom: delivery.usedFallbackFrom, deliveryCode: delivery.deliveryCode, deliveryNote: delivery.deliveryNote, lifecycleMoved, lifecycleError, credentialsStatus };
   } catch (e) {
     console.error('[invitation-sender] dispatch failed:', e);
     if (token) {

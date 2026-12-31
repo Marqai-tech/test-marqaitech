@@ -247,6 +247,9 @@ export async function POST(request: Request) {
       lifecycleMoved?: boolean;
       /** BUG_504 — username shown in the email (employee code or login email) */
       username?: string;
+      /** Classified delivery reason + short note for the UI (see invitation-delivery.ts) */
+      deliveryCode?: string;
+      deliveryNote?: string;
       /** BUG_505 — invite NOT emailed: Login Credentials "Send Credentials" is a manual variant */
       sendTimingSkipped?: boolean;
       /** BUG_505 — reporting-manager FYI copy delivered */
@@ -417,6 +420,8 @@ export async function POST(request: Request) {
           error: emailError,
           ...(autoCreateAccounts ? {} : { autoCreateSkipped: true }),
           ...(sent?.onboardingLink ? { onboardingLink: sent.onboardingLink } : {}),
+          ...(sent?.deliveryCode ? { deliveryCode: sent.deliveryCode } : {}),
+          ...(sent?.deliveryNote ? { deliveryNote: sent.deliveryNote } : {}),
           ...(sent ? { lifecycleMoved: sent.lifecycleMoved } : {}),
         };
 
