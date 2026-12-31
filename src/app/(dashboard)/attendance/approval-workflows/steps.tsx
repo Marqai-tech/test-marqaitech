@@ -907,34 +907,57 @@ export function StepPreview(p: AwStepProps) {
       description="Review the configured approval workflow and make sure all details are correct before finishing."
       badge="Prototype simulation — sample data"
     >
-      {/* summary of configured levels (screen 8 top: scope selectors summary) */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
-        <Field label="Organization/Company">
-          <div className="text-sm text-slate-700 py-2">
-            {draft.levels[0]?.organizationId
-              ? (scope.organizations.find((o) => o.value === draft.levels[0]!.organizationId)?.label ?? '—')
-              : 'All organizations'}
+      {/* BUG_059: the preview is built from the CURRENT wizard levels — one
+       * row per level, each carrying its configured approver and its real
+       * scope values (the old summary read only the first level, and the
+       * wizard used to seed the engine's blueprint chain — "Reporting
+       * Manager" / "HR Administrator" — instead of the configured levels). */}
+      <div className="mb-6">
+        <p className="text-sm font-semibold text-slate-800 mb-2">Configured approval levels</p>
+        {draft.levels.length === 0 ? (
+          <p className="text-sm text-slate-400">No levels configured yet — add them on Step 1.</p>
+        ) : (
+          <div className="space-y-2">
+            {draft.levels.map((l, i) => (
+              <div key={i} className="rounded-xl border border-slate-200 bg-slate-50/50 px-4 py-3 flex items-start gap-3">
+                <span className="flex items-center justify-center w-7 h-7 rounded-full bg-emerald-100 text-emerald-700 text-xs font-bold shrink-0 mt-0.5">
+                  {i + 1}
+                </span>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-semibold text-slate-900">
+                    {l.title}
+                    {l.approverPerson ? <span className="text-slate-400 font-normal"> — {l.approverPerson}</span> : null}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-slate-500">
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200">
+                      {l.approverRole
+                        ? (scope.approvers.find((a) => a.value === l.approverRole)?.label ?? l.approverRole)
+                        : 'Approver not configured'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200">
+                      {l.organizationId
+                        ? (scope.organizations.find((o) => o.value === l.organizationId)?.label ?? l.organizationId)
+                        : 'All organizations'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200">
+                      {l.departmentScope === 'all'
+                        ? 'All departments'
+                        : (scope.departments.find((d) => d.value === l.departmentScope)?.label ?? l.departmentScope)}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200">
+                      {l.gradeScope === 'all'
+                        ? 'All grades'
+                        : (scope.grades.find((g) => g.value === l.gradeScope)?.label ?? l.gradeScope)}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200">
+                      {levelActionsLabel(l.actions, l.commentOnReject)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ))}
           </div>
-        </Field>
-        <Field label="Department">
-          <div className="text-sm text-slate-700 py-2">
-            {draft.levels[0]?.departmentScope === 'all'
-              ? 'All departments'
-              : (scope.departments.find((d) => d.value === draft.levels[0]!.departmentScope)?.label ?? '—')}
-          </div>
-        </Field>
-        <Field label="Grade">
-          <div className="text-sm text-slate-700 py-2">
-            {draft.levels[0]?.gradeScope === 'all'
-              ? 'All grades'
-              : (scope.grades.find((g) => g.value === draft.levels[0]!.gradeScope)?.label ?? '—')}
-          </div>
-        </Field>
-        <Field label="Person/Role">
-          <div className="text-sm text-slate-700 py-2">
-            {scope.approvers.find((a) => a.value === draft.levels[0]?.approverRole)?.label ?? 'Line Manager'}
-          </div>
-        </Field>
+        )}
       </div>
 
       {/* simulator (screen 8 right panel) */}

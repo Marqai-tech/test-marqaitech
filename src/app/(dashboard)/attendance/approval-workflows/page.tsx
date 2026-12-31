@@ -172,7 +172,15 @@ function ApprovalWorkflowsContent() {
       * of an empty default draft. */
       const cfgKey = groupKey === 'UNIFIED' ? 'WFH' : groupKey;
       const cfg = j?.configs?.[cfgKey];
-      if (cfg?.levels) {
+      /* BUG_059: seed the wizard ONLY from a saved config. The GET hands
+       * back the ENGINE blueprint (labels "Reporting Manager" /
+       * "HR Administrator") when nothing is saved — scope 'default' with no
+       * configId — and seeding from it made the preview show levels the
+       * user never configured in this wizard. A fresh group starts from the
+       * wizard's own default draft; a saved row (scope 'company'/'tenant')
+       * still loads exactly as before (BUG_029). */
+      const hasSavedConfig = !!cfg?.configId && cfg?.scope !== 'default';
+      if (cfg?.levels && hasSavedConfig) {
         /* BUG_043: the saved availability (stored inside the config's rules
          * JSON) reloads with the draft — the chosen source must survive
          * leave-and-return instead of resetting to the default. */

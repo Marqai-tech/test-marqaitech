@@ -936,6 +936,47 @@ test("BUG_056: every invalid SLA value shows the message — 169, -5, 2.5, abc, 
   }
 });
 
+/* ─────────────── BUG_059: preview from the current levels ─────────────── */
+
+test("BUG_059: the preview lists the wizard's current levels, never the blueprint", () => {
+  /* a fresh wizard draft is the wizard's own default — one unconfigured
+   * Line Manager, NOT the engine blueprint's Reporting Manager /
+   * HR Administrator chain (which the preview must never inherit). */
+  const fresh = createDefaultApprovalDraft();
+  assert.equal(fresh.levels.length, 1);
+  assert.equal(fresh.levels[0]!.title, "Line Manager");
+
+  /* the QA's scenario: the chain is edited (3 custom levels) — the preview
+   * lists exactly those, in order. */
+  const level = (title: string, role: string): ApprovalLevelDraft => ({
+    title,
+    roleHint: "Configured role",
+    approverRole: role,
+    organizationId: "",
+    departmentScope: "all",
+    gradeScope: "all",
+    approverPerson: "",
+    levelBehaviour: "Required",
+    actions: ["approve", "reject"],
+    commentOnReject: true,
+    mandatory: true,
+  });
+  const d = createDefaultApprovalDraft();
+  d.levels = [level("Line Manager", "reporting_manager")];
+  const chain = appendLevel(appendLevel(d, level("Finance Controller", "department_head")), level("VP Operations", "vp_director"));
+  const preview = simulateRouting(chain, "normal").filter((s) => s.kind === "level").map((s) => s.text);
+  assert.equal(preview.length, 3);
+  assert.ok(preview[0]!.includes("Line Manager"));
+  assert.ok(preview[1]!.includes("Finance Controller"));
+  assert.ok(preview[2]!.includes("VP Operations"));
+  assert.ok(!preview.some((t) => t.includes("Reporting Manager") || t.includes("HR Administrator")));
+  /* deleting a level reflects immediately (the preview follows the draft) */
+  const shortened = { ...chain, levels: chain.levels.slice(0, 2) };
+  const preview2 = simulateRouting(shortened, "normal").filter((s) => s.kind === "level").map((s) => s.text);
+  assert.equal(preview2.length, 2);
+  assert.ok(!preview2.some((t) => t.includes("VP Operations")));
+});
+
 /* ─────────────── BUG_057: SLA settings persistence ─────────────── */
 
 test("BUG_058: next-level escalation warns about the last level (HR fallback)", () => {
