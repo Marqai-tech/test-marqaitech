@@ -426,6 +426,24 @@ export function validateLevel(l: ApprovalLevelDraft, siblings: ApprovalLevelDraf
   return errors;
 }
 
+/* ─── proxy row soundness (BUG_045 — step 2 validation) ─── */
+
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** BUG_045: structural soundness of one committed proxy row (the table on
+ * step 2, screen 5). Names must be present, the proxy must differ from
+ * the original approver, and the window must be ordered. A window in the
+ * past is legitimate history (an expired delegation), so only the Add
+ * Proxy form blocks past dates. Returns undefined when the row is sound. */
+export function validateProxyRow(px: ProxyDraft): string | undefined {
+  if (!px.approverName.trim()) return "Original approver is required";
+  if (!px.proxyName.trim()) return "Proxy is required";
+  if (px.proxyName === px.approverName) return "Proxy must be different from approver";
+  if (!ISO_DAY.test(px.startDate) || !ISO_DAY.test(px.endDate)) return "Start and end dates are required";
+  if (px.endDate < px.startDate) return "End date must be after Start date";
+  return undefined;
+}
+
 /* ─── validation ─── */
 
 const intFail = (v: unknown): boolean => v === null || v === undefined || Number.isNaN(Number(v)) || !Number.isFinite(Number(v));
@@ -450,6 +468,23 @@ export function validateStep(stepKey: string, d: ApprovalWorkflowDraft): { ok: b
       if (!l.actions.length) fail(`levels.${i}.actions`, "Select at least one available action");
     });
     if (!d.requestTypes.length) fail("requestTypes", "At least one request type is required");
+  }
+
+  if (stepKey === "availability") {
+    /* BUG_045: Next on Step 2 is enabled only when the step's data is
+     * valid — the source and the fallback recipient must be real
+     * selections and every committed proxy row must be structurally
+     * sound. Proxies themselves stay optional (an empty table is fine). */
+    if (!(AW_AVAILABILITY_SOURCES as readonly string[]).includes(d.availability.source)) {
+      fail("availability.source", "Availability source is required");
+    }
+    if (!(AW_HR_FALLBACK_RECIPIENTS as readonly string[]).includes(d.availability.hrFallbackRecipient)) {
+      fail("availability.hrFallbackRecipient", "HR fallback recipient is required");
+    }
+    d.proxies.forEach((px, i) => {
+      const rowError = validateProxyRow(px);
+      if (rowError) fail(`proxies.${i}`, rowError);
+    });
   }
 
   if (stepKey === "sla") {

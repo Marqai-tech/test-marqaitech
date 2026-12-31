@@ -37,6 +37,7 @@ import {
   draftFromSaved,
   simulateRouting,
   type ApprovalLevelDraft,
+  type ProxyDraft,
 } from "./model.ts";
 
 /* ─────────────────────── Step registry ─────────────────────── */
@@ -390,11 +391,68 @@ test("step validation: sla hours bounds 1..168", () => {
   assert.equal(validateStep("sla", d).ok, true);
 });
 
-test("availability / preview / finish steps are always valid", () => {
+test("availability / preview / finish steps validate the default draft as ok", () => {
   const d = createDefaultApprovalDraft();
   for (const key of ["availability", "preview", "finish"] as const) {
     assert.equal(validateStep(key, d).ok, true, key);
   }
+});
+
+test("BUG_045: Next on Step 2 is enabled only when the availability data is valid", () => {
+  const iso = (offsetDays: number): string => {
+    const dt = new Date();
+    dt.setUTCDate(dt.getUTCDate() + offsetDays);
+    return dt.toISOString().slice(0, 10);
+  };
+  const proxy = (over: Partial<ProxyDraft>): ProxyDraft => ({
+    id: "px1",
+    approverName: "Rohit Sharma",
+    proxyName: "Priya Nair",
+    startDate: iso(1),
+    endDate: iso(5),
+    scope: "all",
+    status: "active",
+    ...over,
+  });
+
+  /* sound data: the step stays ok — proxies are optional, an empty
+   * table is fine */
+  const base = createDefaultApprovalDraft();
+  assert.equal(validateStep("availability", base).ok, true);
+  const withRow = createDefaultApprovalDraft();
+  withRow.proxies = [proxy({})];
+  assert.equal(validateStep("availability", withRow).ok, true);
+
+  /* missing / wrong availability selections block the step */
+  const badSource = createDefaultApprovalDraft();
+  (badSource.availability as unknown as { source: string }).source = "garbage";
+  const r1 = validateStep("availability", badSource);
+  assert.equal(r1.ok, false);
+  assert.ok(r1.errors["availability.source"]);
+
+  const badRecipient = createDefaultApprovalDraft();
+  (badRecipient.availability as unknown as { hrFallbackRecipient: string }).hrFallbackRecipient = "garbage";
+  const r2 = validateStep("availability", badRecipient);
+  assert.equal(r2.ok, false);
+  assert.ok(r2.errors["availability.hrFallbackRecipient"]);
+
+  /* bad proxy rows block the step with a per-row message */
+  const noNames = createDefaultApprovalDraft();
+  noNames.proxies = [proxy({ approverName: "", proxyName: "" })];
+  assert.ok(validateStep("availability", noNames).errors["proxies.0"]);
+
+  const samePerson = createDefaultApprovalDraft();
+  samePerson.proxies = [proxy({ proxyName: "Rohit Sharma" })];
+  assert.equal(validateStep("availability", samePerson).errors["proxies.0"], "Proxy must be different from approver");
+
+  const inverted = createDefaultApprovalDraft();
+  inverted.proxies = [proxy({ startDate: iso(5), endDate: iso(1) })];
+  assert.equal(validateStep("availability", inverted).errors["proxies.0"], "End date must be after Start date");
+
+  /* an expired (past) window is legitimate history — never blocks */
+  const expired = createDefaultApprovalDraft();
+  expired.proxies = [proxy({ startDate: iso(-30), endDate: iso(-10) })];
+  assert.equal(validateStep("availability", expired).ok, true);
 });
 
 test("validateAll aggregates every step error", () => {

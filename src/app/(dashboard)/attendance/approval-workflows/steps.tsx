@@ -450,7 +450,7 @@ function EditLevelModal({
 /* ═══════════════ Step 2 — Availability & Fail-Back + Proxy Management ═══════════════ */
 
 export function StepAvailability(p: AwStepProps) {
-  const { draft, set, scope, onAddProxy, onDeleteProxy, proxySaving } = p;
+  const { draft, set, scope, errors, onAddProxy, onDeleteProxy, proxySaving } = p;
   const [showAdd, setShowAdd] = useState(false);
 
   return (
@@ -467,7 +467,7 @@ export function StepAvailability(p: AwStepProps) {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
-          <Field label="Availability Source" helper="Unavailability comes only from leave / delegation / manual mark-out.">
+          <Field label="Availability Source" helper="Unavailability comes only from leave / delegation / manual mark-out." error={errors['availability.source']}>
             <SelectInput
               value={draft.availability.source}
               onChange={(v) => set('availability.source', v)}
@@ -476,9 +476,10 @@ export function StepAvailability(p: AwStepProps) {
                 { value: 'manual_mark_out', label: 'Manual mark-out only' },
                 { value: 'none', label: 'Always available' },
               ]}
+              error={!!errors['availability.source']}
             />
           </Field>
-          <Field label="HR Fallback Recipient">
+          <Field label="HR Fallback Recipient" error={errors['availability.hrFallbackRecipient']}>
             <SelectInput
               value={draft.availability.hrFallbackRecipient}
               onChange={(v) => set('availability.hrFallbackRecipient', v)}
@@ -487,6 +488,7 @@ export function StepAvailability(p: AwStepProps) {
                 { value: 'specific_hr', label: 'Specific HR user' },
                 { value: 'none', label: 'No fallback' },
               ]}
+              error={!!errors['availability.hrFallbackRecipient']}
             />
           </Field>
         </div>
@@ -547,8 +549,8 @@ export function StepAvailability(p: AwStepProps) {
                   </td>
                 </tr>
               ) : (
-                draft.proxies.map((px) => (
-                  <ProxyRow key={px.id} px={px} onDelete={() => onDeleteProxy?.(px.id)} />
+                draft.proxies.map((px, i) => (
+                  <ProxyRow key={px.id} px={px} error={errors[`proxies.${i}`]} onDelete={() => onDeleteProxy?.(px.id)} />
                 ))
               )}
             </tbody>
@@ -584,7 +586,7 @@ function InfoTile({ icon, title, text }: { icon: React.ReactNode; title: string;
   );
 }
 
-function ProxyRow({ px, onDelete }: { px: ProxyDraft; onDelete: () => void }) {
+function ProxyRow({ px, error, onDelete }: { px: ProxyDraft; error?: string; onDelete: () => void }) {
   const color =
     px.status === 'active'
       ? 'bg-emerald-100 text-emerald-700'
@@ -596,6 +598,9 @@ function ProxyRow({ px, onDelete }: { px: ProxyDraft; onDelete: () => void }) {
       <td className="px-4 py-3">
         <p className="font-medium text-slate-800">{px.approverName}</p>
         <p className="text-[11px] text-slate-400">on behalf of</p>
+        {/* BUG_045: a structurally broken row explains itself instead of
+         * silently letting Next through. */}
+        {error ? <p className="text-xs text-red-600 mt-1">{error}</p> : null}
       </td>
       <td className="px-4 py-3">
         <p className="font-medium text-slate-800">{px.proxyName}</p>
