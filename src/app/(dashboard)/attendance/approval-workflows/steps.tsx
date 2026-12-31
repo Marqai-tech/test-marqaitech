@@ -24,6 +24,7 @@ import {
   awGroupByKey,
   appendLevel,
   dedupeScopeOptions,
+  renumberLevelTitles,
   levelActionsLabel,
   escalationRecipientLabel,
   nextLevelNumber,
@@ -105,7 +106,10 @@ export function StepHierarchy(p: AwStepProps) {
   const removeLevel = (i: number) => {
     if (draft.levels.length <= 1) return; // keep at least one level
     const next = draft.levels.filter((_, idx) => idx !== i);
-    set('levels', next);
+    /* BUG_039: keep auto-titles aligned with positions — a "Level 3"
+     * that slid up to position 2 after the delete becomes "Level 2", so
+     * the popup ("Edit level {index + 1}") and the card always agree. */
+    set('levels', renumberLevelTitles(next));
     setEditing(null);
   };
 

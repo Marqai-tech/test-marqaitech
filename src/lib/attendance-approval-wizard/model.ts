@@ -261,6 +261,19 @@ export function appendLevel(d: ApprovalWorkflowDraft, level: ApprovalLevelDraft)
   return { ...d, levels: [...d.levels, level] };
 }
 
+const AUTO_LEVEL_TITLE = /^Level \d+$/;
+
+/** BUG_039: auto-titled levels ("Level N") must carry their 1-based
+ * position — number levels in order 1, 2, 3. After a delete (or when a
+ * saved config reloads), stale auto-titles are renumbered to match their
+ * position; custom titles are never rewritten. */
+export function renumberLevelTitles(levels: ApprovalLevelDraft[]): ApprovalLevelDraft[] {
+  return levels.map((l, i) => {
+    const t = l.title.trim();
+    return AUTO_LEVEL_TITLE.test(t) && t !== `Level ${i + 1}` ? { ...l, title: `Level ${i + 1}` } : l;
+  });
+}
+
 /** Screen 2 action line: "Approve - Reject (comment mandatory)". The comment
  * suffix attaches to the Reject word itself, so a Recommend step follows it:
  * "Approve - Reject (comment mandatory) - Recommend". */
@@ -446,7 +459,7 @@ export function draftFromSaved(row: Record<string, unknown>): ApprovalWorkflowDr
 
   const levels = Array.isArray(row.levels) ? row.levels : [];
   if (levels.length) {
-    d.levels = levels.map((raw: Record<string, unknown>) => {
+    d.levels = renumberLevelTitles(levels.map((raw: Record<string, unknown>) => {
       const scope = (raw.scope ?? {}) as Record<string, unknown>;
       return {
         title: str(raw.label || raw.title) || "Level",
@@ -463,7 +476,7 @@ export function draftFromSaved(row: Record<string, unknown>): ApprovalWorkflowDr
         commentOnReject: raw.commentOnReject !== false,
         mandatory: raw.mandatory !== false,
       };
-    });
+    }));
   }
 
   const rt = Array.isArray(row.requestTypes) ? row.requestTypes.map(String) : [];

@@ -23,6 +23,7 @@ import {
   validateAll,
   nextLevelNumber,
   appendLevel,
+  renumberLevelTitles,
   validateLevel,
   dedupeScopeOptions,
   AW_APPROVER_ROLE_OPTIONS,
@@ -326,6 +327,39 @@ test("BUG_036: only attendance approver roles are offered — Security (Turnstil
   for (const v of ["reporting_manager", "department_head", "hr_admin", "project_manager", "vp_director"]) {
     assert.ok(AW_APPROVER_ROLE_OPTIONS.some((o) => o.value === v), `${v} must remain selectable`);
   }
+});
+
+test("BUG_039: levels are numbered in order 1, 2, 3 — auto titles renumber after a delete", () => {
+  const d = createDefaultApprovalDraft();
+  d.levels[0]!.title = "Reporting Manager";
+  d.levels[0]!.approverRole = "reporting_manager";
+  d.levels.push({ ...d.levels[0]!, title: "HR Administrator", approverRole: "hr_admin" });
+  d.levels.push({ ...d.levels[0]!, title: "Level 3", approverRole: "vp_director" });
+
+  // "Delete Level 2" → the auto-titled level slides up to position 2 and is renumbered
+  const after = renumberLevelTitles(d.levels.filter((_, i) => i !== 1));
+  assert.deepEqual(after.map((l) => l.title), ["Reporting Manager", "Level 2"]);
+
+  // custom titles are never rewritten (only exact "Level N" auto titles)
+  const custom = renumberLevelTitles([{ ...d.levels[0]!, title: "Line Manager" }, { ...d.levels[0]!, title: "Level 3 — HR escalation" }]);
+  assert.deepEqual(custom.map((l) => l.title), ["Line Manager", "Level 3 — HR escalation"]);
+
+  // a fresh add is titled by its appended position, and the popup agrees (index + 1)
+  const added = appendLevel({ ...d, levels: after }, { ...d.levels[0]!, title: `Level ${nextLevelNumber(after)}` });
+  assert.equal(added.levels.length, 3);
+  assert.equal(added.levels[2]!.title, "Level 3");
+  assert.equal(added.levels[2]!.title, `Level ${2 + 1}`, "popup 'Edit level 3' must match the card");
+
+  // draftFromSaved renumbers stale auto-titles from old saves too
+  const reloaded = draftFromSaved({
+    group: "REGULARIZATION",
+    name: "x",
+    levels: [
+      { label: "Reporting Manager", actorType: "reporting_manager", actions: ["approve"] },
+      { label: "Level 3", actorType: "vp_director", actions: ["approve"] },
+    ],
+  });
+  assert.deepEqual(reloaded.levels.map((l) => l.title), ["Reporting Manager", "Level 2"]);
 });
 
 /* ─────────────────────── Proxy status ─────────────────────── */
