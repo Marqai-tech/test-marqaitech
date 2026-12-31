@@ -34,6 +34,7 @@ import {
   AW_REQUEST_GROUPS,
   awGroupByKey,
   createDefaultApprovalDraft,
+  dedupeScopeOptions,
   draftFromSaved,
   proxyStatusFor,
   validateStep,
@@ -146,21 +147,21 @@ function ApprovalWorkflowsContent() {
       safe<{ companies: { id: string; name: string }[] }>('/api/companies'),
     ]);
     return {
-      organizations: [
+      organizations: dedupeScopeOptions([
         { value: '', label: 'All organizations' },
         ...(companies?.companies ?? []).map((c) => ({ value: c.id, label: c.name })),
-      ],
-      departments: [
+      ]),
+      departments: dedupeScopeOptions([
         { value: 'all', label: 'All departments' },
         ...(departments?.data ?? []).map((d) => ({ value: d.id, label: d.name })),
-      ],
-      persons: [
+      ]),
+      persons: dedupeScopeOptions([
         { value: '', label: 'Select person/role' },
         ...(employees?.employees ?? []).map((e) => ({
           value: e.id,
           label: `${e.firstName ?? ''} ${e.lastName ?? ''}${e.employeeId ? ' — ' + e.employeeId : ''}`.trim(),
         })),
-      ],
+      ]),
     };
   }, []);
 

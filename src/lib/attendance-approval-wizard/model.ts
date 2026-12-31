@@ -296,6 +296,19 @@ export function escalationRecipientLabel(v: string): string {
 
 /* ─── per-level validation (edit popup Save) ─── */
 
+/** BUG_035: dropdown scope options must appear exactly once — the edit
+ * popup prepends its own "All …"/"Select …" entry while the page's scope
+ * lists already lead with an entry carrying the same value. Dedupes by
+ * value only: distinct persons may legitimately share a display label. */
+export function dedupeScopeOptions<T extends { value: string; label: string }>(options: T[]): T[] {
+  const seen = new Set<string>();
+  return options.filter((o) => {
+    if (seen.has(o.value)) return false;
+    seen.add(o.value);
+    return true;
+  });
+}
+
 export interface LevelFieldErrors {
   title?: string;
   approverRole?: string;

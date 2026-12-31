@@ -24,6 +24,7 @@ import {
   nextLevelNumber,
   appendLevel,
   validateLevel,
+  dedupeScopeOptions,
   proxyStatusFor,
   escalationRecipientLabel,
   levelActionsLabel,
@@ -259,6 +260,27 @@ test("BUG_032: an invalid step always exposes its errors — Next's disable is e
   // validation re-runs on every draft change (stepErrors memo) — valid data clears the block
   d.levels[0]!.approverRole = "reporting_manager";
   assert.equal(validateStep("hierarchy", d).ok, true);
+});
+
+test("BUG_035: every scope dropdown entry appears exactly once (by value)", () => {
+  const ALL_DEPT = { value: "all", label: "All departments" };
+  const scopeDepartments = [ALL_DEPT, { value: "d1", label: "Engineering" }, { value: "d2", label: "Sales" }];
+
+  // popup wiring: dedupeScopeOptions([ALL_DEPT, ...scope.departments])
+  const options = dedupeScopeOptions([ALL_DEPT, ...scopeDepartments]);
+  assert.deepEqual(options.map((o) => o.label), ["All departments", "Engineering", "Sales"]);
+
+  // duplicate API rows collapse to one entry per value
+  const dupApi = dedupeScopeOptions([ALL_DEPT, { value: "all", label: "All departments" }, { value: "d1", label: "Engineering" }, { value: "d1", label: "Engineering" }]);
+  assert.deepEqual(dupApi.map((o) => o.value), ["all", "d1"]);
+
+  // distinct persons may share a display label — value-based dedupe keeps them
+  const persons = dedupeScopeOptions([{ value: "", label: "Select person/role" }, { value: "p1", label: "John Doe" }, { value: "p2", label: "John Doe" }]);
+  assert.equal(persons.length, 3);
+
+  // organizations: 'Select Organization' and 'All organizations' share value '' → one entry
+  const orgs = dedupeScopeOptions([{ value: "", label: "Select Organization" }, { value: "", label: "All organizations" }, { value: "c1", label: "Acme" }]);
+  assert.deepEqual(orgs.map((o) => o.label), ["Select Organization", "Acme"]);
 });
 
 /* ─────────────────────── Proxy status ─────────────────────── */

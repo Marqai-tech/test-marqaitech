@@ -23,6 +23,7 @@ import {
   AW_SCENARIOS,
   awGroupByKey,
   appendLevel,
+  dedupeScopeOptions,
   levelActionsLabel,
   escalationRecipientLabel,
   nextLevelNumber,
@@ -287,7 +288,9 @@ function EditLevelModal({
             <SelectInput
               value={edited.organizationId}
               onChange={(v) => commit({ organizationId: v })}
-              options={[ALL_ORG, ...scope.organizations]}
+              /* BUG_035: scope lists already lead with an entry of the same
+               * value — dedupe so every dropdown entry appears once. */
+              options={dedupeScopeOptions([ALL_ORG, ...scope.organizations])}
               error={!!err('organizationId')}
             />
           </Field>
@@ -295,14 +298,14 @@ function EditLevelModal({
             <SelectInput
               value={edited.departmentScope}
               onChange={(v) => commit({ departmentScope: v })}
-              options={[ALL_DEPT, ...scope.departments]}
+              options={dedupeScopeOptions([ALL_DEPT, ...scope.departments])}
             />
           </Field>
           <Field label="Grade" required>
             <SelectInput
               value={edited.gradeScope}
               onChange={(v) => commit({ gradeScope: v })}
-              options={[ALL_GRADE, ...scope.grades]}
+              options={dedupeScopeOptions([ALL_GRADE, ...scope.grades])}
             />
           </Field>
           <Field label="Approver Role / Name" required error={err('approverRole') || levelErrors.approverRole}>
