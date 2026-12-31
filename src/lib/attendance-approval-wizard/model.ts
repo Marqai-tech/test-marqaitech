@@ -104,6 +104,10 @@ export type AwRequestType = (typeof AW_REQUEST_TYPES)[number]["value"];
 export const AW_LEVEL_ACTIONS = ["approve", "reject", "recommend"] as const;
 export type LevelAction = (typeof AW_LEVEL_ACTIONS)[number];
 
+/** BUG_038: maximum length of a level title — blank titles are blocked and
+ * anything longer than this cap is rejected with a message. */
+export const LEVEL_TITLE_MAX = 100;
+
 /** BUG_036: approver roles valid for attendance approvals (the wizard's
  * Approver dropdown). Security (Turnstile) verifies gate/visitor passes —
  * it is not an approver for regularisation / OD / OT / unified requests,
@@ -331,11 +335,14 @@ export interface LevelFieldErrors {
  * "Save level" button — a level must not enter the wizard draft with an
  * empty Approver ("Select Approver"). Empty object = level is saveable.
  * BUG_037: an all-unticked actions list is equally unsaveable — at least
- * one of Approve / Reject / Recommend must remain. */
+ * one of Approve / Reject / Recommend must remain.
+ * BUG_038: the title is required and capped at LEVEL_TITLE_MAX. */
 export function validateLevel(l: ApprovalLevelDraft): LevelFieldErrors {
   const errors: LevelFieldErrors = {};
   if (!l.approverRole.trim()) errors.approverRole = "Approver is required";
   if (!l.actions.length) errors.actions = "Select at least one available action";
+  if (!l.title.trim()) errors.title = "Level title is required";
+  else if (l.title.trim().length > LEVEL_TITLE_MAX) errors.title = `Level title must be at most ${LEVEL_TITLE_MAX} characters`;
   return errors;
 }
 
@@ -353,6 +360,8 @@ export function validateStep(stepKey: string, d: ApprovalWorkflowDraft): { ok: b
     if (!d.levels.length) fail("levels", "At least one approval level is required");
     d.levels.forEach((l, i) => {
       if (!l.title.trim()) fail(`levels.${i}.title`, "Level title is required");
+      /* BUG_038: same cap as the popup's Save guard */
+      else if (l.title.trim().length > LEVEL_TITLE_MAX) fail(`levels.${i}.title`, `Level title must be at most ${LEVEL_TITLE_MAX} characters`);
       if (!l.approverRole.trim()) fail(`levels.${i}.approverRole`, "Approver role / name is required");
       if (!l.actions.length) fail(`levels.${i}.actions`, "Select at least one available action");
     });

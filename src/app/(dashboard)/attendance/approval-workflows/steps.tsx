@@ -323,8 +323,15 @@ function EditLevelModal({
               options={LEVEL_BEHAVIOURS}
             />
           </Field>
-          <Field label="Title">
-            <TextInput value={edited.title} onChange={(v) => commit({ title: v })} placeholder="Level 2" />
+          {/* BUG_038: title is required and capped at LEVEL_TITLE_MAX —
+           * the popup guard blocks the save and shows the message. */}
+          <Field label="Title" required error={err('title') || levelErrors.title}>
+            <TextInput
+              value={edited.title}
+              onChange={(v) => commit({ title: v })}
+              placeholder="Level 2"
+              error={!!(err('title') || levelErrors.title)}
+            />
           </Field>
         </div>
 

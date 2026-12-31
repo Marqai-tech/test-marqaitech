@@ -26,6 +26,7 @@ import {
   validateLevel,
   dedupeScopeOptions,
   AW_APPROVER_ROLE_OPTIONS,
+  LEVEL_TITLE_MAX,
   proxyStatusFor,
   escalationRecipientLabel,
   levelActionsLabel,
@@ -228,6 +229,27 @@ test("BUG_037: a level with every action unticked cannot be saved — at least o
   const ok = validateLevel({ ...noActions, actions: ["approve", "reject"] });
   assert.deepEqual(Object.keys(ok), []);
   assert.equal(validateStep("hierarchy", appendLevel(d, { ...noActions, actions: ["approve", "reject"] })).ok, true);
+});
+
+test("BUG_038: level title is required and capped — blank and over-length titles are blocked", () => {
+  const d = createDefaultApprovalDraft();
+  d.levels[0]!.approverRole = "reporting_manager";
+  const base: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2" };
+
+  // popup guard: blank / whitespace-only blocked
+  assert.equal(validateLevel({ ...base, title: "" }).title, "Level title is required");
+  assert.equal(validateLevel({ ...base, title: "   " }).title, "Level title is required");
+  // over the cap blocked with a message stating the maximum
+  assert.equal(validateLevel({ ...base, title: "T".repeat(LEVEL_TITLE_MAX + 1) }).title, `Level title must be at most ${LEVEL_TITLE_MAX} characters`);
+  // at the cap exactly — still valid
+  assert.equal(validateLevel({ ...base, title: "T".repeat(LEVEL_TITLE_MAX) }).title, undefined);
+
+  // step validation applies the same cap (card error + Next gate)
+  const over = appendLevel(d, { ...base, title: "T".repeat(LEVEL_TITLE_MAX + 1) });
+  assert.equal(validateStep("hierarchy", over).ok, false);
+  assert.ok(validateStep("hierarchy", over).errors["levels.1.title"]);
+  const ok = appendLevel(d, { ...base, title: "Reasonable title" });
+  assert.equal(validateStep("hierarchy", ok).ok, true);
 });
 
 test("step validation: at least one request type required", () => {
