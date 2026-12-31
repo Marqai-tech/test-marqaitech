@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getDb } from '@/lib/tenant-db';
+import { getDb, getPlatformDb } from '@/lib/tenant-db';
 import { hashPasswordFast, getTokenFromHeaders, verifyToken } from '@/lib/auth';
 import { getDataScope } from '@/lib/roleAccess';
 import { getEmpModuleRules, empDenyReason, generatePolicyPassword, checkPasswordPolicy } from '@/lib/employee-module-rules';
@@ -336,7 +336,10 @@ export async function POST(request: Request) {
               data: { password: hashedPwd, status: 'active', mustChangePassword: forceChange },
             });
             // Directory "view password": mirror the temp password onto the account.
-            await storeDisplayPassword(db, null, userAccount.id, pwd, loginEmail);
+            // Platform DB too — the login ladder checks the platform row FIRST,
+            // so a mirror only in the tenant DB would leave the Directory
+            // showing "Not set" while the platform login actually works.
+            await storeDisplayPassword(db, getPlatformDb(), userAccount.id, pwd, loginEmail);
             await db.employee.update({ where: { id: emp.id }, data: { userId: userAccount.id } }).catch(() => null);
           } else {
             // BUG_550 — a NEW account inherits the Employee Role chosen on Add
@@ -366,8 +369,9 @@ export async function POST(request: Request) {
             });
             await db.employee.update({ where: { id: emp.id }, data: { userId: newUser.id } }).catch(() => null);
             userAccount = newUser;
-            // Directory "view password": mirror the temp password onto the new account.
-            await storeDisplayPassword(db, null, newUser.id, pwd, loginEmail);
+            // Directory "view password": mirror the temp password onto the new account
+            // (tenant + platform — see the note above).
+            await storeDisplayPassword(db, getPlatformDb(), newUser.id, pwd, loginEmail);
             // BUG_550 — RBAC assignment for the exact resolved role (best-effort).
             if (intendedRoleName) {
               try {

@@ -15,6 +15,7 @@ import {
   ensureDisplayPasswordColumn,
   storeDisplayPassword,
   fetchDisplayPasswords,
+  fetchDisplayPasswordByEmails,
 } from '@/lib/display-password';
 
 // Vercel serverless function timeout: Hobby=10s, Pro=60s. Set to 60s so
@@ -523,8 +524,21 @@ export async function GET(request: Request) {
     // Written by every password-issuing flow via storeDisplayPassword(); lets HR
     // see and copy the exact password the employee logs in with. The route is
     // already gated to HR/admin roles (canAccessEmployeeSettings above).
+    //
+    // Directory password fix — read BOTH databases. The login ladder checks
+    // the platform DB first, then the tenant DB, so the working password can
+    // be mirrored in either one (and the platform row's id can differ from
+    // Employee.userId). Both maps are merged here (platform wins) and a
+    // by-email fallback resolves rows whose id does not match Employee.userId.
     await ensureDisplayPasswordColumn(db);
-    const displayPwMap = await fetchDisplayPasswords(db);
+    try {
+      await ensureDisplayPasswordColumn(getPlatformDb());
+    } catch { /* platform column sync is best-effort */ }
+    const platformDbForMirror = getPlatformDb();
+    const [displayPwMap, displayPwEmailMap] = await Promise.all([
+      fetchDisplayPasswords(db, platformDbForMirror),
+      fetchDisplayPasswordByEmails(db, platformDbForMirror),
+    ]);
 
     const result = employees.map((emp) => {
       // ─── Auto-sync stale User email ───
@@ -619,7 +633,14 @@ export async function GET(request: Request) {
         userRole: emp.user?.role || null,
         // Directory "view password" — the plaintext mirror of the current login
         // password (null when no credential has been issued for this account yet).
-        password: emp.userId ? displayPwMap.get(emp.userId) || null : null,
+        // Resolution order: platform/tenant mirror by account id, then by the
+        // official email, then by the linked account's email — mirrors written
+        // to either database with a different id still resolve.
+        password:
+          (emp.userId ? displayPwMap.get(String(emp.userId)) || null : null)
+          || (emp.email ? displayPwEmailMap.get(String(emp.email).toLowerCase()) || null : null)
+          || (emp.user?.email ? displayPwEmailMap.get(String(emp.user.email).toLowerCase()) || null : null)
+          || null,
       };
     });
 

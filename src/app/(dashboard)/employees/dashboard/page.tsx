@@ -938,19 +938,65 @@ function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, 
   );
 }
 
+// ─── copyText — clipboard with fallback ────────────────────────────────────
+// navigator.clipboard is unavailable (or rejects) in insecure contexts and
+// some browsers — the copy then silently failed while the toast claimed
+// success. Try the async clipboard API first, then fall back to a temporary
+// textarea + execCommand('copy'). Returns whether a copy actually happened.
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* fall through to the legacy path */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-1000px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 // ─── PasswordCell — Directory "view password" ─────────────────────────────
 // Shows the employee's CURRENT login password (the plaintext mirror synced by
-// every password-issuing flow). Masked by default, per-row reveal toggle and a
-// copy button. HR can copy the password and log in as that employee — the value
-// shown is exactly what the login route verifies.
-function PasswordCell({ password, toast }: { password: string | null; toast: (m: string, t?: string) => void }) {
+// every password-issuing flow). Masked by default, per-row reveal toggle, a
+// copy button and an Update button that jumps straight into the assign/reset
+// password modal. HR can copy the password and log in as that employee — the
+// value shown is exactly what the login route verifies.
+function PasswordCell({ password, toast, onUpdate }: { password: string | null; toast: (m: string, t?: string) => void; onUpdate?: () => void }) {
   const [show, setShow] = useState(false);
   if (!password) {
-    return <span style={{ fontSize: 11.5, color: 'var(--mute)' }}>Not set</span>;
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <span style={{ fontSize: 11.5, color: 'var(--mute)' }}>Not set</span>
+        {onUpdate && (
+          <button
+            type="button"
+            title="Set password"
+            onClick={(ev) => { ev.stopPropagation(); onUpdate(); }}
+            style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 2, display: 'flex', color: 'var(--mute-2)' }}
+          >
+            <Icon name="key" size={14} />
+          </button>
+        )}
+      </div>
+    );
   }
-  const copy = () => {
-    navigator.clipboard?.writeText(password).catch(() => {});
-    toast('Password copied to clipboard.', 'blue');
+  const copy = async () => {
+    const ok = await copyText(password);
+    toast(ok ? 'Password copied to clipboard.' : 'Copy failed — select the password text and copy manually.', ok ? 'blue' : 'red');
   };
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -976,12 +1022,22 @@ function PasswordCell({ password, toast }: { password: string | null; toast: (m:
       >
         <Icon name="copy" size={14} />
       </button>
+      {onUpdate && (
+        <button
+          type="button"
+          title="Update password"
+          onClick={(ev) => { ev.stopPropagation(); onUpdate(); }}
+          style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 2, display: 'flex', color: 'var(--mute-2)' }}
+        >
+          <Icon name="key" size={14} />
+        </button>
+      )}
     </div>
   );
 }
 
 // ─── DirectoryTab ──────────────────────────────────────────────────────────
-function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
+function DirectoryTab({ openEmp, openPw, toast, go, employees, onSaved }: any) {
   const [q, setQ] = useState('');
   const [f, setF] = useState('All');
   const [view, setView] = useState('table');
@@ -1207,7 +1263,7 @@ function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
                   )}
                 </td>
                 <td onClick={(ev) => ev.stopPropagation()}>
-                  <PasswordCell password={e.password || null} toast={toast} />
+                  <PasswordCell password={e.password || null} toast={toast} onUpdate={openPw ? () => openPw(e) : undefined} />
                 </td>
                 <td>
                   <Icon name="chevRight" size={15} style={{ color: 'var(--mute-2)' }} />
@@ -1232,7 +1288,7 @@ function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
                 <ProfileDNA dna={e.dna} />
               </div>
               <div onClick={(ev) => ev.stopPropagation()} style={{ marginTop: 6 }}>
-                <PasswordCell password={e.password || null} toast={toast} />
+                <PasswordCell password={e.password || null} toast={toast} onUpdate={openPw ? () => openPw(e) : undefined} />
               </div>
             </div>
           ))}
@@ -1257,9 +1313,9 @@ function DrawerPasswordRow({ password, toast }: { password: string | null; toast
       </div>
     );
   }
-  const copy = () => {
-    navigator.clipboard?.writeText(password).catch(() => {});
-    toast('Password copied to clipboard.', 'blue');
+  const copy = async () => {
+    const ok = await copyText(password);
+    toast(ok ? 'Password copied to clipboard.' : 'Copy failed — select the password text and copy manually.', ok ? 'blue' : 'red');
   };
   return (
     <div style={{ fontSize: 11.5, color: 'var(--mute)', display: 'flex', alignItems: 'center', gap: 6, marginTop: 3 }}>
@@ -1288,7 +1344,7 @@ function DrawerPasswordRow({ password, toast }: { password: string | null; toast
 }
 
 // ─── EmployeeDrawer ──────────────────────────────────────────────────────────
-function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
+function EmployeeDrawer({ emp, onClose, toast, policy, onSaved, autoOpenPw }: any) {
   const router = useRouter();
   const [pwOpen, setPwOpen] = useState(false);
   const [pwState, setPwState] = useState<any>({});
@@ -1302,6 +1358,16 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
   // delivered, keep the new credentials visible here so HR can share them with
   // the employee directly (the modal used to close and the password was lost).
   const [pwOutcome, setPwOutcome] = useState<{ username: string; password: string; error: string } | null>(null);
+  // Directory password fix — the Directory rows carry a key icon that opens
+  // the drawer with the assign/reset password modal already up, so HR can
+  // update a password in one click without hunting through the drawer.
+  useEffect(() => {
+    if (emp && autoOpenPw) {
+      setPwOutcome(null);
+      setPwOpen(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [emp, autoOpenPw]);
   if (!emp) return null;
   // BUG_377/439 — completeness over the remaining sections only (no Health / Statutory)
   const names = DNA_SECTIONS;
@@ -1543,10 +1609,10 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
               <button
                 type="button"
                 className="btn btn-soft sm"
-                onClick={() => {
+                onClick={async () => {
                   const text = `Username: ${pwOutcome.username}\nPassword: ${pwOutcome.password}`;
-                  navigator.clipboard?.writeText(text).catch(() => {});
-                  toast('Credentials copied — share them with the employee directly.', 'blue');
+                  const ok = await copyText(text);
+                  toast(ok ? 'Credentials copied — share them with the employee directly.' : 'Copy failed — select the credentials text and copy manually.', ok ? 'blue' : 'red');
                 }}
               >
                 <Icon name="copy" size={13} />
@@ -1587,6 +1653,13 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
 function Dashboard({ go, toast, policy, employees, requests, editLog, onSaved }: any) {
   const [tab, setTab] = useState('overview');
   const [emp, setEmp] = useState<any>(null);
+  // Directory password fix — when the Directory's key icon is used the drawer
+  // should open with the assign/reset password modal already up.
+  const [autoPw, setAutoPw] = useState(false);
+  const openPwFor = (e: any) => {
+    setAutoPw(true);
+    setEmp(e);
+  };
 
   const trend = buildHeadcountTrend(employees);
   const depts = buildDepts(employees);
@@ -1649,9 +1722,9 @@ function Dashboard({ go, toast, policy, employees, requests, editLog, onSaved }:
           upcoming={upcoming}
         />
       ) : (
-        <DirectoryTab openEmp={setEmp} toast={toast} go={go} employees={employees} onSaved={onSaved} />
+        <DirectoryTab openEmp={setEmp} openPw={openPwFor} toast={toast} go={go} employees={employees} onSaved={onSaved} />
       )}
-      <EmployeeDrawer emp={emp} onClose={() => setEmp(null)} toast={toast} policy={policy} onSaved={onSaved} />
+      <EmployeeDrawer emp={emp} onClose={() => { setEmp(null); setAutoPw(false); }} toast={toast} policy={policy} onSaved={onSaved} autoOpenPw={autoPw} />
     </div>
   );
 }
