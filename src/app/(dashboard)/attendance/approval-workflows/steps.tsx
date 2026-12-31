@@ -7,7 +7,7 @@
  *
  *  Step 1  Approval Hierarchy & Request-Type rule     (screen 2 + edit modal screen 3)
  *  Step 2  Approval Availability and Fail-Back and Proxy Management (screen 4 + proxy table screen 5 + Add Proxy modal screen 6)
- *  Step 3  SLA and Escalations                        (screen 7)
+ *  Step 3  Escalation Matrix                        (screen 7)
  *  Step 4  Workflow Preview                           (screen 8 simulator)
  *  Step 5  Finish
  */
@@ -785,13 +785,15 @@ function AddProxyModal({
   );
 }
 
-/* ═══════════════ Step 3 — SLA & Escalation ═══════════════ */
+/* ═══════════════ Step 3 — Escalation Matrix (BUG_053) ═══════════════ */
 
 export function StepSla(p: AwStepProps) {
   const { draft, set, errors } = p;
   return (
     <Card
-      title="SLA & Escalation"
+      /* BUG_053: the specification names this step "Escalation Matrix" —
+       * the registry title, this heading and the stepper all read the same. */
+      title="Escalation Matrix"
       description="Configure SLA timelines and escalation rules for approval requests. Define escalation levels, set escalation time and choose the next approver, in case of delays."
       badge="SAMPLE VALUES"
     >

@@ -6,7 +6,7 @@
  * 5-step wizard cloned from the uploaded screen specification (screens 1–8):
  *   1. Approval Hierarchy & Request-Type rule
  *   2. Approval Availability and Fail-Back and Proxy Management
- *   3. SLA and Escalations
+ *   3. Escalation Matrix
  *   4. Workflow Preview
  *   5. Finish
  *

@@ -4,7 +4,7 @@
  * 5-step wizard for the Attendance Regularisation approval workflow:
  *   1. Approval Hierarchy & Request-Type rule   (levels + covered request types)
  *   2. Approval Availability and Fail-Back and Proxy Management
- *   3. SLA and Escalations
+ *   3. Escalation Matrix
  *   4. Workflow Preview                        (simulator with sample data)
  *   5. Finish
  *
@@ -28,7 +28,7 @@ export interface AwStep {
 export const AW_STEPS: AwStep[] = [
   { key: "hierarchy", title: "Approval Hierarchy & Request-Type rule" },
   { key: "availability", title: "Approval Availability and Fail-Back and Proxy Management" },
-  { key: "sla", title: "SLA and Escalations" },
+  { key: "sla", title: "Escalation Matrix" },
   { key: "preview", title: "Workflow Preview" },
   { key: "finish", title: "Finish" },
 ];

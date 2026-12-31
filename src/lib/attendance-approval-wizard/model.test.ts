@@ -4,7 +4,7 @@
  * wizard (uploaded screens 1–8):
  *   Step 1  Approval Hierarchy & Request-Type rule  (levels + request types)
  *   Step 2  Approval Availability & Fail-Back and Proxy Management
- *   Step 3  SLA & Escalation
+ *   Step 3  Escalation Matrix
  *   Step 4  Preview & Finish (workflow preview / simulator)
  *   (Proxy management lives on step 2 as its own panel + Add Proxy modal.)
  *
@@ -56,7 +56,7 @@ test("5 wizard steps exist in screen order", () => {
     [
       "Approval Hierarchy & Request-Type rule",
       "Approval Availability and Fail-Back and Proxy Management",
-      "SLA and Escalations",
+      "Escalation Matrix",
       "Workflow Preview",
       "Finish",
     ],
