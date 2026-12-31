@@ -63,6 +63,8 @@ export interface AwStepProps {
   scope: AwScopeOptions;
   /* proxy panel actions (page owns the fetch cycle) */
   onAddProxy?: (row: { approverPerson: string; proxyPerson: string; startDate: string; endDate: string; scope: string }) => void;
+  /* BUG_052: editing a committed proxy row (page owns the fetch cycle). */
+  onEditProxy?: (id: string, row: { approverPerson: string; proxyPerson: string; startDate: string; endDate: string; scope: string }) => void;
   onDeleteProxy?: (id: string) => void;
   proxySaving?: boolean;
   /* BUG_040: the page persists a level deletion immediately (workflow-config
@@ -454,8 +456,11 @@ function EditLevelModal({
 /* ═══════════════ Step 2 — Availability & Fail-Back + Proxy Management ═══════════════ */
 
 export function StepAvailability(p: AwStepProps) {
-  const { draft, set, scope, errors, onAddProxy, onDeleteProxy, proxySaving } = p;
+  const { draft, set, scope, errors, onAddProxy, onEditProxy, onDeleteProxy, proxySaving } = p;
   const [showAdd, setShowAdd] = useState(false);
+  /* BUG_052: the row being edited — its values prefill the modal and the
+   * submit routes to onEditProxy instead of onAddProxy. */
+  const [editRow, setEditRow] = useState<ProxyDraft | null>(null);
 
   return (
     <>
@@ -554,7 +559,13 @@ export function StepAvailability(p: AwStepProps) {
                 </tr>
               ) : (
                 draft.proxies.map((px, i) => (
-                  <ProxyRow key={px.id} px={px} error={errors[`proxies.${i}`]} onDelete={() => onDeleteProxy?.(px.id)} />
+                  <ProxyRow
+                    key={px.id}
+                    px={px}
+                    error={errors[`proxies.${i}`]}
+                    onEdit={() => setEditRow(px)}
+                    onDelete={() => onDeleteProxy?.(px.id)}
+                  />
                 ))
               )}
             </tbody>
@@ -563,16 +574,34 @@ export function StepAvailability(p: AwStepProps) {
       </Card>
 
       {/* Add Proxy modal (screen 6) — BUG_051: the scope dropdown derives
-       * from the active request group, so only that group's scopes appear. */}
-      {showAdd ? (
+       * from the active request group, so only that group's scopes appear.
+       * BUG_052: the same modal edits a committed row (prefilled). */}
+      {showAdd || editRow ? (
         <AddProxyModal
           group={draft.group}
           scope={scope}
           saving={proxySaving}
-          onClose={() => setShowAdd(false)}
-          onSubmit={(row) => {
-            onAddProxy?.(row);
+          mode={editRow ? 'edit' : 'add'}
+          initial={
+            editRow
+              ? {
+                  approverPerson: editRow.approverId ?? '',
+                  proxyPerson: editRow.proxyId ?? '',
+                  startDate: editRow.startDate,
+                  endDate: editRow.endDate,
+                  scope: editRow.scope,
+                }
+              : undefined
+          }
+          onClose={() => {
             setShowAdd(false);
+            setEditRow(null);
+          }}
+          onSubmit={(row) => {
+            if (editRow) onEditProxy?.(editRow.id, row);
+            else onAddProxy?.(row);
+            setShowAdd(false);
+            setEditRow(null);
           }}
         />
       ) : null}
@@ -592,7 +621,7 @@ function InfoTile({ icon, title, text }: { icon: React.ReactNode; title: string;
   );
 }
 
-function ProxyRow({ px, error, onDelete }: { px: ProxyDraft; error?: string; onDelete: () => void }) {
+function ProxyRow({ px, error, onEdit, onDelete }: { px: ProxyDraft; error?: string; onEdit: () => void; onDelete: () => void }) {
   const color =
     px.status === 'active'
       ? 'bg-emerald-100 text-emerald-700'
@@ -625,9 +654,15 @@ function ProxyRow({ px, error, onDelete }: { px: ProxyDraft; error?: string; onD
         </span>
       </td>
       <td className="px-4 py-3">
-        <button type="button" onClick={onDelete} className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50" title="Delete proxy">
-          <FiTrash2 className="w-4 h-4" />
-        </button>
+        {/* BUG_052: edit the delegation (prefilled modal) + delete. */}
+        <div className="flex items-center gap-1">
+          <button type="button" onClick={onEdit} className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-600 hover:bg-emerald-50" title="Edit proxy">
+            <FiEdit2 className="w-4 h-4" />
+          </button>
+          <button type="button" onClick={onDelete} className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-50" title="Delete proxy">
+            <FiTrash2 className="w-4 h-4" />
+          </button>
+        </div>
       </td>
     </tr>
   );
@@ -644,6 +679,8 @@ function AddProxyModal({
   group,
   scope,
   saving,
+  mode = 'add',
+  initial,
   onClose,
   onSubmit,
 }: {
@@ -651,21 +688,31 @@ function AddProxyModal({
   group: AwGroupKey;
   scope: AwScopeOptions;
   saving?: boolean;
+  /* BUG_052: 'edit' prefills the committed row's values and routes the
+   * submit to the update path; the heading and button read accordingly. */
+  mode?: 'add' | 'edit';
+  initial?: { approverPerson: string; proxyPerson: string; startDate: string; endDate: string; scope: string };
   onClose: () => void;
   onSubmit: (row: { approverPerson: string; proxyPerson: string; startDate: string; endDate: string; scope: string }) => void;
 }) {
   const today = new Date().toISOString().slice(0, 10);
-  const [approver, setApprover] = useState('');
-  const [proxy, setProxy] = useState('');
-  const [startDate, setStartDate] = useState(today);
-  const [endDate, setEndDate] = useState(today);
-  const [scopeSel, setScopeSel] = useState('all');
+  /* BUG_052: a prefilled edit starts from the row's own values — including
+   * its original start date, which stays valid when the edit keeps it. */
+  const originalStart = mode === 'edit' ? (initial?.startDate ?? today) : undefined;
+  const [approver, setApprover] = useState(initial?.approverPerson ?? '');
+  const [proxy, setProxy] = useState(initial?.proxyPerson ?? '');
+  const [startDate, setStartDate] = useState(initial?.startDate ?? today);
+  const [endDate, setEndDate] = useState(initial?.endDate ?? today);
+  const [scopeSel, setScopeSel] = useState(initial?.scope ?? 'all');
 
   /* BUG_047: the form explains itself — every failing rule shows its
    * message under its field, and a complete valid form always enables
    * the Add proxy button (it can never stay grey for good data).
-   * BUG_050: the same `today` drives the picker's min and the validation. */
-  const formErrors = validateProxyForm({ approverPerson: approver, proxyPerson: proxy, startDate, endDate }, today);
+   * BUG_050: the same `today` drives the picker's min and the validation.
+   * BUG_052: in edit mode the row's own original start stays valid (an
+   * unchanged start is legitimate history), so the row can be edited
+   * without being forced to move a window it already carries. */
+  const formErrors = validateProxyForm({ approverPerson: approver, proxyPerson: proxy, startDate, endDate }, today, originalStart);
   const canAdd = Object.keys(formErrors).length === 0;
   /* the pickers can only offer real entries when the directory loaded —
    * otherwise tell the user instead of greying the button silently. */
@@ -674,7 +721,7 @@ function AddProxyModal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={onClose}>
       <div className="bg-white rounded-xl shadow-xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6" onClick={(e) => e.stopPropagation()}>
-        <h3 className="text-lg font-semibold text-slate-900">Add proxy</h3>
+        <h3 className="text-lg font-semibold text-slate-900">{mode === 'edit' ? 'Edit proxy' : 'Add proxy'}</h3>
         <p className="text-sm text-slate-500 mt-0.5">Select the approver and proxy details for attendance regularisation.</p>
 
         {!hasPersons ? (
@@ -694,8 +741,11 @@ function AddProxyModal({
             <SelectInput value={proxy} onChange={setProxy} error={!!formErrors.proxy} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
           </Field>
           <Field label="Start date *" required error={formErrors.startDate}>
-            {/* BUG_050: the picker cannot offer past dates at all. */}
-            <TextInput type="date" value={startDate} onChange={setStartDate} min={today} error={!!formErrors.startDate} />
+            {/* BUG_050: the picker cannot offer past dates at all. BUG_052:
+             * an edit cannot move the start EARLIER than the row's own start
+             * (that history stays legitimate), so the min is the original
+             * start instead of today when editing. */}
+            <TextInput type="date" value={startDate} onChange={setStartDate} min={mode === 'edit' ? (originalStart ?? today) : today} error={!!formErrors.startDate} />
           </Field>
           <Field label="End date *" required error={formErrors.endDate}>
             {/* BUG_049: the End date picker cannot offer dates before the
@@ -723,11 +773,11 @@ function AddProxyModal({
           <button
             type="button"
             disabled={!canAdd || saving}
-            title={canAdd ? 'Add the proxy delegation' : 'Fill all mandatory fields to add the proxy'}
+            title={canAdd ? (mode === 'edit' ? 'Save the proxy delegation changes' : 'Add the proxy delegation') : 'Fill all mandatory fields to add the proxy'}
             onClick={() => onSubmit({ approverPerson: approver, proxyPerson: proxy, startDate, endDate, scope: scopeSel })}
             className="h-10 px-5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-40"
           >
-            {saving ? 'Adding…' : 'Add proxy'}
+            {saving ? (mode === 'edit' ? 'Saving…' : 'Adding…') : mode === 'edit' ? 'Save changes' : 'Add proxy'}
           </button>
         </div>
       </div>

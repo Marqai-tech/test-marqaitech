@@ -171,6 +171,55 @@ export async function POST(request: NextRequest) {
   }
 }
 
+/** PUT — edit an existing delegation (the step-2 table's edit action,
+ * BUG_052). Same guards as POST; only the editable fields are updated and
+ * only a row of the caller's own tenant can change. */
+export async function PUT(request: NextRequest) {
+  const db = await getDb(request);
+  try {
+    const token = getTokenFromHeaders(request);
+    if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
+    const decoded = await verifyToken(token);
+    if (!decoded) return NextResponse.json({ error: 'Invalid token' }, { status: 401, headers: corsHeaders() });
+    if (!ADMIN_ROLES.includes(decoded.role as string)) {
+      return NextResponse.json({ error: 'Only admins can manage attendance proxies' }, { status: 403, headers: corsHeaders() });
+    }
+    const tenantId = (decoded as any).tenantId;
+    if (!tenantId) return NextResponse.json({ error: 'No tenant context' }, { status: 400, headers: corsHeaders() });
+
+    const { searchParams } = new URL(request.url);
+    const id = searchParams.get('id');
+    if (!id) return NextResponse.json({ error: 'ID is required' }, { status: 400, headers: corsHeaders() });
+
+    await ensureTable(db);
+    const body = await request.json();
+    const { approverId, proxyId, startDate, endDate, scope = 'all', reason = '' } = body;
+    if (!approverId || !proxyId || !startDate || !endDate) {
+      return NextResponse.json({ error: 'approverId, proxyId, startDate, endDate are required' }, { status: 400, headers: corsHeaders() });
+    }
+    if (approverId === proxyId) {
+      return NextResponse.json({ error: 'Approver and proxy cannot be the same person' }, { status: 400, headers: corsHeaders() });
+    }
+    if (new Date(endDate) < new Date(startDate)) {
+      return NextResponse.json({ error: 'End date cannot be earlier than start date' }, { status: 400, headers: corsHeaders() });
+    }
+
+    const updated = await db.$executeRawUnsafe(
+      `UPDATE "AttendanceProxyDelegation"
+       SET "approverId" = $1, "proxyId" = $2, "startDate" = $3, "endDate" = $4, "scope" = $5, "reason" = $6, "updatedAt" = NOW()
+       WHERE "id" = $7 AND "tenantId" = $8`,
+      approverId, proxyId, startDate, endDate, scope, reason || null, id, tenantId,
+    );
+    if (!updated) {
+      return NextResponse.json({ error: 'Proxy delegation not found' }, { status: 404, headers: corsHeaders() });
+    }
+    return NextResponse.json({ success: true, message: 'Attendance proxy delegation updated' }, { headers: corsHeaders() });
+  } catch (error) {
+    console.error('[attendance-proxy PUT] Error:', error);
+    return NextResponse.json({ error: 'Internal server error' }, { status: 500, headers: corsHeaders() });
+  }
+}
+
 /** DELETE — remove a delegation (screen 5 dustbin action). */
 export async function DELETE(request: NextRequest) {
   const db = await getDb(request);

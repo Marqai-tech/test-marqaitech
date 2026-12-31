@@ -206,6 +206,10 @@ export interface ProxyDraft {
   id: string;
   approverName: string;
   proxyName: string;
+  /** BUG_052: the row's person ids (when the backend provides them) so the
+   * edit modal can prefill its pickers with the exact employees. */
+  approverId?: string;
+  proxyId?: string;
   startDate: string;
   endDate: string;
   /** "all" or "attendance" (scope dropdown on screen 6) */
@@ -477,8 +481,16 @@ export interface ProxyFormErrors {
  * same-day hand-over is legitimate and is the modal's default).
  * BUG_050: past start dates are blocked — a NEW delegation cannot start
  * before today. (Expired windows already in the step-2 table stay
- * legitimate history; only the Add Proxy form rejects past dates.) */
-export function validateProxyForm(v: ProxyFormValues, todayISO: string = new Date().toISOString().slice(0, 10)): ProxyFormErrors {
+ * legitimate history; only the Add Proxy form rejects past dates.)
+ * BUG_052: `originalStartISO` is the row's existing start when the form is
+ * used to EDIT a delegation — a start the row already carries (and that
+ * the edit keeps) is legitimate history, so only a NEW past start is
+ * rejected; changing the start to a different past day still fails. */
+export function validateProxyForm(
+  v: ProxyFormValues,
+  todayISO: string = new Date().toISOString().slice(0, 10),
+  originalStartISO?: string,
+): ProxyFormErrors {
   const errors: ProxyFormErrors = {};
   if (!v.approverPerson.trim()) errors.approver = "Approver is required";
   if (!v.proxyPerson.trim()) errors.proxy = "Proxy is required";
@@ -492,8 +504,9 @@ export function validateProxyForm(v: ProxyFormValues, todayISO: string = new Dat
     errors.endDate = "End date must be after Start date";
   }
   /* BUG_050: the window starts today or later — the picker's min and this
-   * guard both use the same `today`. */
-  if (v.startDate && v.startDate < todayISO) {
+   * guard both use the same `today`. BUG_052: an unchanged original start
+   * (an edit that keeps the row's existing start) stays valid. */
+  if (v.startDate && v.startDate < todayISO && v.startDate !== originalStartISO) {
     errors.startDate = "Start date cannot be in the past";
   }
   return errors;

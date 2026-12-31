@@ -873,3 +873,27 @@ test("BUG_051: proxy scope values display their request-type labels", () => {
   /* unknown scope values pass through untouched. */
   assert.equal(proxyScopeLabel("custom-scope"), "custom-scope");
 });
+
+/* ─────────────────── BUG_052: proxy edit form rules ─────────────────── */
+
+test("BUG_052: an edit that keeps the row's original start stays valid", () => {
+  const today = "2026-12-31";
+  const values = { approverPerson: "e1", proxyPerson: "e2", startDate: "2026-12-20", endDate: "2027-01-05" };
+  /* add mode: a past start is rejected (BUG_050 contract unchanged). */
+  assert.equal(validateProxyForm(values, today).startDate, "Start date cannot be in the past");
+  /* edit mode: the SAME start the row already carries is legitimate
+   * history — only a NEW past start is rejected. */
+  const edited = validateProxyForm(values, today, "2026-12-20");
+  assert.equal(edited.startDate, undefined);
+  assert.deepEqual(edited, {});
+  /* changing the start to a different past day still fails in edit mode. */
+  assert.equal(
+    validateProxyForm({ ...values, startDate: "2026-12-25" }, today, "2026-12-20").startDate,
+    "Start date cannot be in the past",
+  );
+  /* every other rule keeps working in edit mode. */
+  assert.equal(
+    validateProxyForm({ ...values, approverPerson: "e2" }, today, "2026-12-20").proxy,
+    "Proxy must be different from approver",
+  );
+});

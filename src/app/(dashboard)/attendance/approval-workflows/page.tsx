@@ -205,12 +205,16 @@ function ApprovalWorkflowsContent() {
   const loadProxies = useCallback(async () => {
     try {
       const res = await fetch('/api/attendance/proxy-delegations', { headers: getSessionAuthHeaders() });
-      if (!res.ok) return [] as Array<{ id: string; approverId: string; approverName: string; proxyName: string; startDate: string; endDate: string; scope: string; status: string }>;
+      if (!res.ok) return [] as Array<{ id: string; approverId: string; proxyId: string; approverName: string; proxyName: string; startDate: string; endDate: string; scope: string; status: string }>;
       const j = await res.json();
       const rows = (j.data ?? []).map((r: Record<string, unknown>) => ({
         id: String(r.id),
         approverName: String(r.approverName ?? 'Unknown'),
         proxyName: String(r.proxyName ?? 'Unknown'),
+        /* BUG_052: keep the person ids so the edit modal prefills its pickers
+         * with the exact employees (names are display-only). */
+        approverId: String(r.approverId ?? ''),
+        proxyId: String(r.proxyId ?? ''),
         startDate: String(r.startDate ?? '').slice(0, 10),
         endDate: String(r.endDate ?? '').slice(0, 10),
         scope: String(r.scope ?? 'all'),
@@ -258,6 +262,35 @@ function ApprovalWorkflowsContent() {
       await loadProxies();
     } catch {
       toast.error('Failed to add proxy — network error');
+    } finally {
+      setProxySaving(false);
+    }
+  };
+
+  /* ── BUG_052: proxy edit (step-2 table's edit action → PUT) ── */
+  const editProxy = async (id: string, row: { approverPerson: string; proxyPerson: string; startDate: string; endDate: string; scope: string }) => {
+    setProxySaving(true);
+    try {
+      const res = await fetch(`/api/attendance/proxy-delegations?id=${id}`, {
+        method: 'PUT',
+        headers: getSessionAuthHeaders(),
+        body: JSON.stringify({
+          approverId: row.approverPerson,
+          proxyId: row.proxyPerson,
+          startDate: row.startDate,
+          endDate: row.endDate,
+          scope: row.scope,
+        }),
+      });
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(j.error || 'Failed to update proxy');
+        return;
+      }
+      toast.success('Proxy delegation updated');
+      await loadProxies();
+    } catch {
+      toast.error('Failed to update proxy — network error');
     } finally {
       setProxySaving(false);
     }
@@ -547,7 +580,7 @@ function ApprovalWorkflowsContent() {
   const errorsShown = showErrors || !stepValid ? stepErrors.errors : {};
   const stepProps = {
     draft, set, errors: errorsShown, scope,
-    onAddProxy: addProxy, onDeleteProxy: deleteProxy, proxySaving,
+    onAddProxy: addProxy, onEditProxy: editProxy, onDeleteProxy: deleteProxy, proxySaving,
     onDeleteLevel: deleteLevel,
     /* BUG_042: level add/edit persists immediately, like the delete. */
     onSaveLevel: saveLevel,
