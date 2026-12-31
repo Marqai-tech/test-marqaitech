@@ -32,6 +32,7 @@ import {
   nextLevelNumber,
   normalizeSlaHoursInput,
   escalationFallbackWarning,
+  proxySummary,
   proxyScopeOptions,
   proxyScopeLabel,
   simulateRouting,
@@ -900,6 +901,13 @@ export function StepPreview(p: AwStepProps) {
   const { draft, scope } = p;
   const [scenario, setScenario] = useState<AwScenario>('normal');
   const steps = simulateRouting(draft, scenario);
+  /* BUG_060: the real proxy state the preview shows — how many
+   * delegations are configured and which are active right now. */
+  const proxies = proxySummary(draft);
+  const proxySummaryLabel =
+    proxies.total === 0
+      ? 'None configured'
+      : `${proxies.total} configured${proxies.active.length > 0 ? ` — ${proxies.active.join(', ')} (active)` : ' — none active'}`;
 
   return (
     <Card
@@ -958,6 +966,19 @@ export function StepPreview(p: AwStepProps) {
             ))}
           </div>
         )}
+      </div>
+
+      {/* BUG_060: the preview shows the real configured settings — SLA per
+       * level, escalation, availability and the configured proxies (the
+       * old preview omitted all of them). */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-1 mb-6">
+        <SummaryRow label="SLA per level" value={`${draft.sla.slaHours} hours`} />
+        <SummaryRow
+          label="Escalation"
+          value={`${escalationRecipientLabel(draft.sla.escalationRecipient)}${draft.sla.autoEscalate ? ' (auto)' : ''}`}
+        />
+        <SummaryRow label="Availability source" value={availabilitySourceLabel(draft.availability.source)} />
+        <SummaryRow label="Proxies" value={proxySummaryLabel} />
       </div>
 
       {/* simulator (screen 8 right panel) */}

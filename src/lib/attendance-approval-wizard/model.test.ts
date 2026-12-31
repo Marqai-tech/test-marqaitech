@@ -28,6 +28,7 @@ import {
   AW_SLA_NOTIFICATIONS,
   escalationFallbackWarning,
   ESCALATION_FALLBACK_WARNING,
+  proxySummary,
   appendLevel,
   renumberLevelTitles,
   validateLevel,
@@ -975,6 +976,40 @@ test("BUG_059: the preview lists the wizard's current levels, never the blueprin
   const preview2 = simulateRouting(shortened, "normal").filter((s) => s.kind === "level").map((s) => s.text);
   assert.equal(preview2.length, 2);
   assert.ok(!preview2.some((t) => t.includes("VP Operations")));
+});
+
+/* ─────────────── BUG_060: preview settings summary ─────────────── */
+
+test("BUG_060: proxySummary counts the configured delegations and names the active ones", () => {
+  const d = createDefaultApprovalDraft();
+  /* the QA's scenario: one active proxy */
+  d.proxies.push({
+    id: "px1",
+    approverName: "Rohit Sharma",
+    proxyName: "Priya Verma",
+    startDate: "2026-12-20",
+    endDate: "2027-01-05",
+    scope: "regularization",
+    status: "active",
+  });
+  const asOf = new Date("2026-12-31T00:00:00Z");
+  const s = proxySummary(d, asOf);
+  assert.equal(s.total, 1);
+  assert.equal(s.active.length, 1);
+  assert.match(s.active[0]!, /Priya Verma for Rohit Sharma/);
+  /* an expired delegation still counts but is not active */
+  d.proxies[0]!.startDate = "2026-11-01";
+  d.proxies[0]!.endDate = "2026-11-30";
+  const expired = proxySummary(d, asOf);
+  assert.equal(expired.total, 1);
+  assert.equal(expired.active.length, 0);
+  /* a scheduled delegation is not active yet either */
+  d.proxies[0]!.startDate = "2027-02-01";
+  d.proxies[0]!.endDate = "2027-02-10";
+  assert.equal(proxySummary(d, asOf).active.length, 0);
+  /* an empty table summarizes as zero */
+  d.proxies = [];
+  assert.deepEqual(proxySummary(d, asOf), { total: 0, active: [] });
 });
 
 /* ─────────────── BUG_057: SLA settings persistence ─────────────── */

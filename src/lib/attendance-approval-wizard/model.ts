@@ -735,6 +735,17 @@ export function draftFromSaved(row: Record<string, unknown>): ApprovalWorkflowDr
   return d;
 }
 
+/** BUG_060: the preview's proxy summary — how many delegations are
+ * configured and which are active right now (each as "proxy for
+ * approver"), so the Step-4 preview shows the real configured proxies
+ * instead of omitting them. */
+export function proxySummary(d: ApprovalWorkflowDraft, asOf: Date = new Date()): { total: number; active: string[] } {
+  const active = d.proxies
+    .filter((p) => proxyStatusFor(p.startDate, p.endDate, asOf) === "active")
+    .map((p) => `${p.proxyName} for ${p.approverName}`);
+  return { total: d.proxies.length, active };
+}
+
 /* ─── workflow preview / simulator (screen 8) ─── */
 
 export type AwScenario = "normal" | "recommend" | "fallback" | "escalation" | "final";
