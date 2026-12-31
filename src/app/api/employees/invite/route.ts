@@ -8,6 +8,8 @@ import type { LoginSecuritySection, LoginCredentialsSection } from '@/lib/employ
 // BUG_500/501 — per-employee "Send credentials to" + "Profile Completion Due"
 // saved by Add Employee drive the recipient and the complete-by line here.
 import { loadEmployeeCreationPrefs, profileCompletionDueDate } from '@/lib/employee-creation-prefs';
+// Directory "view password" — keep the plaintext mirror in sync with the hash
+import { ensureDisplayPasswordColumn, storeDisplayPassword } from '@/lib/display-password';
 
 /**
  * POST /api/employees/invite — New Joiners & Invites → "Send Invites"
@@ -85,6 +87,10 @@ function generateRandomPassword(length = 12): string {
 /** POST — Send invite emails to employees with login credentials */
 export async function POST(request: Request) {
   const db = await getDb(request);
+  // Directory "view password": make sure the plaintext mirror column exists
+  // before this route writes it (idempotent, non-fatal). No platform mirror is
+  // used here — the invite flow only creates/updates the tenant-DB User row.
+  await ensureDisplayPasswordColumn(db);
   try {
     const token = getTokenFromHeaders(request);
     if (!token) return NextResponse.json({ error: 'Unauthorized' }, { status: 401, headers: corsHeaders() });
@@ -329,6 +335,8 @@ export async function POST(request: Request) {
               where: { id: userAccount.id },
               data: { password: hashedPwd, status: 'active', mustChangePassword: forceChange },
             });
+            // Directory "view password": mirror the temp password onto the account.
+            await storeDisplayPassword(db, null, userAccount.id, pwd, loginEmail);
             await db.employee.update({ where: { id: emp.id }, data: { userId: userAccount.id } }).catch(() => null);
           } else {
             // BUG_550 — a NEW account inherits the Employee Role chosen on Add
@@ -358,6 +366,8 @@ export async function POST(request: Request) {
             });
             await db.employee.update({ where: { id: emp.id }, data: { userId: newUser.id } }).catch(() => null);
             userAccount = newUser;
+            // Directory "view password": mirror the temp password onto the new account.
+            await storeDisplayPassword(db, null, newUser.id, pwd, loginEmail);
             // BUG_550 — RBAC assignment for the exact resolved role (best-effort).
             if (intendedRoleName) {
               try {

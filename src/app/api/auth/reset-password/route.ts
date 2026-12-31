@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getPlatformDb } from '@/lib/tenant-db';
 import { hashPassword, verifyPassword } from '@/lib/auth';
 import { resolveUserForPasswordReset, ensurePasswordResetTable } from '@/lib/password-reset-utils';
+import { storeDisplayPassword } from '@/lib/display-password';
 
 /**
  * POST /api/auth/reset-password
@@ -168,6 +169,10 @@ export async function POST(request: Request) {
       data: { password: newHash, status: 'active' },
     });
 
+    // Directory "view password": mirror the new password onto the account so
+    // the Directory keeps showing the password that actually works at login.
+    await storeDisplayPassword(db, null, user.id, newPassword, user.email);
+
     // If user was found in tenant DB, also update the platform DB User row
     // (if one exists with the same email) so login works from both DB paths.
     if (db !== platformDb) {
@@ -175,6 +180,14 @@ export async function POST(request: Request) {
         where: { email },
         data: { password: newHash, status: 'active' },
       }).catch(() => null);
+      // Directory "view password": refresh the platform mirror copy too.
+      try {
+        await platformDb.$executeRawUnsafe(
+          `UPDATE "User" SET "displayPassword" = $1, "updatedAt" = NOW() WHERE "email" = $2`,
+          newPassword,
+          email,
+        );
+      } catch { /* non-fatal */ }
     }
 
     console.log(`[ResetPassword] Password reset successfully for ${email}`);

@@ -11,6 +11,11 @@ import {
   checkPasswordPolicy,
   generatePolicyPassword,
 } from '@/lib/employee-module-rules';
+import {
+  ensureDisplayPasswordColumn,
+  storeDisplayPassword,
+  fetchDisplayPasswords,
+} from '@/lib/display-password';
 
 // Vercel serverless function timeout: Hobby=10s, Pro=60s. Set to 60s so
 // bulk credential generation (which hashes many bcrypt passwords) doesn't
@@ -326,6 +331,8 @@ export async function GET(request: Request) {
         `ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "lastLogout" TIMESTAMP(3)`,
         `ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "createdAt" TIMESTAMP(3) NOT NULL DEFAULT NOW()`,
         `ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT NOW()`,
+        // Directory "view password" mirror — HR can see/copy the exact login password
+        `ALTER TABLE "User" ADD COLUMN IF NOT EXISTS "displayPassword" TEXT`,
       ];
       for (const sql of syncStatements) {
         try {
@@ -512,6 +519,13 @@ export async function GET(request: Request) {
 
     console.log('[Credentials GET] Found', employeesRaw.length, 'raw, deduped to', employees.length, 'of', total);
 
+    // ─── Directory "view password" — load the plaintext mirror (User.displayPassword) ───
+    // Written by every password-issuing flow via storeDisplayPassword(); lets HR
+    // see and copy the exact password the employee logs in with. The route is
+    // already gated to HR/admin roles (canAccessEmployeeSettings above).
+    await ensureDisplayPasswordColumn(db);
+    const displayPwMap = await fetchDisplayPasswords(db);
+
     const result = employees.map((emp) => {
       // ─── Auto-sync stale User email ───
       // If the employee has a linked User account AND the User's email differs
@@ -603,6 +617,9 @@ export async function GET(request: Request) {
         credentialsInvitedAt: (emp as any).credentialsInvitedAt || null,
         lastLogin: emp.user?.lastLogin || null,
         userRole: emp.user?.role || null,
+        // Directory "view password" — the plaintext mirror of the current login
+        // password (null when no credential has been issued for this account yet).
+        password: emp.userId ? displayPwMap.get(emp.userId) || null : null,
       };
     });
 
@@ -632,6 +649,13 @@ export async function POST(request: Request) {
     if (!canAccessEmployeeSettings(jwtRole)) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403, headers: corsHeaders() });
     }
+
+    // Directory "view password": make sure the plaintext mirror column exists
+    // before this route writes it (idempotent, non-fatal).
+    await ensureDisplayPasswordColumn(db);
+    try {
+      await ensureDisplayPasswordColumn(getPlatformDb());
+    } catch { /* platform column sync is best-effort */ }
 
     if (jwtRole === 'super_admin') {
       if (tenantIdParam) {
@@ -1022,6 +1046,11 @@ export async function POST(request: Request) {
           continue;
         }
 
+        // ─── Directory "view password": mirror the plaintext onto the account ───
+        // Covers BOTH the password_reset path (existing account) and the
+        // account_created path (new User row) — targetUserId is final here.
+        await storeDisplayPassword(db, platformDb, targetUserId, pwd, loginEmail);
+
         // ─── Mark credentials as 'invited' on the Employee record ───
         // This is the source-of-truth for the credentials page.
         // Without this, the employee would still show as "No Account"
@@ -1153,6 +1182,9 @@ export async function POST(request: Request) {
                 where: { id: emp.id },
                 data: { userId: existingUser.id },
               });
+              // Directory "view password": mirror the plaintext onto the linked
+              // account (tenant + platform) so the Directory shows the working password.
+              await storeDisplayPassword(db, platformDb, existingUser.id, pwd, loginEmail);
               // Mark credentials as 'invited' (source-of-truth for credentials page)
               await db.$executeRawUnsafe(
                 `UPDATE "Employee" SET "credentialsStatus" = 'invited', "credentialsInvitedAt" = NOW(), "credentialsInvitedBy" = $1, "updatedAt" = NOW() WHERE "id" = $2`,

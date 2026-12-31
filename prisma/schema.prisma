@@ -531,6 +531,12 @@ model User {
   // must set a new password at first login before the app is usable. Cleared
   // by /api/auth/change-password.
   mustChangePassword Boolean @default(false)
+  // Directory "view password": plaintext mirror of the CURRENT login password
+  // so HR can see/copy the exact credential the employee logs in with.
+  // Written ONLY via src/lib/display-password.ts helpers (kept in sync by every
+  // password write path); never used for authentication (bcrypt hash stays in
+  // the `password` column).
+  displayPassword String?
   lastLogin  DateTime?
   lastLogout DateTime?
 

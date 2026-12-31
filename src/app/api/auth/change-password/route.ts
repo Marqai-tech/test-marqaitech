@@ -3,6 +3,7 @@ import { getPlatformDb, getDbForTenant, getDbForTenantById } from '@/lib/tenant-
 import { hashPassword, verifyPassword, getTokenFromHeaders, verifyToken } from '@/lib/auth';
 import { syncEssActivationOnPasswordSet } from '@/lib/ess-activation-sync';
 import { decideCurrentPasswordCheck, ENTER_CURRENT_PASSWORD_MESSAGE } from '@/lib/password-change-policy';
+import { ensureDisplayPasswordColumn, storeDisplayPassword } from '@/lib/display-password';
 
 /**
  * POST /api/auth/change-password — Task 134
@@ -186,6 +187,12 @@ export async function POST(request: Request) {
     // password" flag so the app stops forcing the set-new-password screen.
     await db.user.update({ where: { id: userId }, data: { password: newHash, mustChangePassword: false } });
 
+    // Directory "view password": keep the plaintext mirror in sync with the
+    // new password (employee self-change would otherwise leave the Directory
+    // showing a password that no longer works).
+    await ensureDisplayPasswordColumn(db);
+    await storeDisplayPassword(db, null, userId, newPassword, row.email);
+
     // ── Mirror sync (both directions, best-effort, never blocks the change) ──
     let mirrored = false;
     if (db !== platformDb) {
@@ -201,6 +208,10 @@ export async function POST(request: Request) {
           .catch(() => null);
         mirrored = !!byEmail;
       }
+      // Directory "view password": refresh the platform mirror copy too.
+      // row.id is always passed (no-op when the mirror id differs) and the
+      // email fallback inside the helper covers different-id mirror pairs.
+      await storeDisplayPassword(platformDb, null, row.id, newPassword, row.email);
     } else if (row.tenantId) {
       // Home = platform DB but the account belongs to a tenant → refresh the
       // tenant DB copy so tenant-host login accepts the new password too.
@@ -220,6 +231,8 @@ export async function POST(request: Request) {
             .catch(() => null);
           mirrored = !!byEmail;
         }
+        // Directory "view password": refresh the tenant copy too.
+        await storeDisplayPassword(tenantDb, null, row.id, newPassword, row.email);
       } catch {
         // Tenant DB unreachable — the primary change already succeeded.
       }

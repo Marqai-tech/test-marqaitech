@@ -938,6 +938,48 @@ function OverviewTab({ go, openEmp, toast, employees, requests, editLog, trend, 
   );
 }
 
+// ─── PasswordCell — Directory "view password" ─────────────────────────────
+// Shows the employee's CURRENT login password (the plaintext mirror synced by
+// every password-issuing flow). Masked by default, per-row reveal toggle and a
+// copy button. HR can copy the password and log in as that employee — the value
+// shown is exactly what the login route verifies.
+function PasswordCell({ password, toast }: { password: string | null; toast: (m: string, t?: string) => void }) {
+  const [show, setShow] = useState(false);
+  if (!password) {
+    return <span style={{ fontSize: 11.5, color: 'var(--mute)' }}>Not set</span>;
+  }
+  const copy = () => {
+    navigator.clipboard?.writeText(password).catch(() => {});
+    toast('Password copied to clipboard.', 'blue');
+  };
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+      <span
+        className="mono"
+        style={{ minWidth: 84, fontSize: 12, fontWeight: 600, color: 'var(--ink)', letterSpacing: show ? 0.3 : 1.2 }}
+      >
+        {show ? password : '•'.repeat(Math.min(password.length, 12))}
+      </span>
+      <button
+        type="button"
+        title={show ? 'Hide password' : 'Show password'}
+        onClick={(ev) => { ev.stopPropagation(); setShow(!show); }}
+        style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 2, display: 'flex', color: 'var(--mute-2)' }}
+      >
+        <Icon name={show ? 'eyeOff' : 'eye'} size={14} />
+      </button>
+      <button
+        type="button"
+        title="Copy password"
+        onClick={(ev) => { ev.stopPropagation(); copy(); }}
+        style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 2, display: 'flex', color: 'var(--mute-2)' }}
+      >
+        <Icon name="copy" size={14} />
+      </button>
+    </div>
+  );
+}
+
 // ─── DirectoryTab ──────────────────────────────────────────────────────────
 function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
   const [q, setQ] = useState('');
@@ -1106,6 +1148,7 @@ function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
               <th>Status</th>
               <th>Profile DNA</th>
               <th>Login</th>
+              <th>Password</th>
               <th></th>
             </tr>
           </thead>
@@ -1163,6 +1206,9 @@ function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
                     <Pill label={e.login === 'None' ? 'Not set' : e.login} tone={e.login} />
                   )}
                 </td>
+                <td onClick={(ev) => ev.stopPropagation()}>
+                  <PasswordCell password={e.password || null} toast={toast} />
+                </td>
                 <td>
                   <Icon name="chevRight" size={15} style={{ color: 'var(--mute-2)' }} />
                 </td>
@@ -1185,6 +1231,9 @@ function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
                 <Pill label={e.status} />
                 <ProfileDNA dna={e.dna} />
               </div>
+              <div onClick={(ev) => ev.stopPropagation()} style={{ marginTop: 6 }}>
+                <PasswordCell password={e.password || null} toast={toast} />
+              </div>
             </div>
           ))}
         </div>
@@ -1194,6 +1243,46 @@ function DirectoryTab({ openEmp, toast, go, employees, onSaved }: any) {
           No employees match this filter.
         </div>
       )}
+    </div>
+  );
+}
+
+// ─── DrawerPasswordRow — password row inside the drawer's Login & access card ─
+function DrawerPasswordRow({ password, toast }: { password: string | null; toast: (m: string, t?: string) => void }) {
+  const [show, setShow] = useState(false);
+  if (!password) {
+    return (
+      <div style={{ fontSize: 11.5, color: 'var(--mute)', marginTop: 3 }}>
+        Password · <span className="mono">Not set — use Assign</span>
+      </div>
+    );
+  }
+  const copy = () => {
+    navigator.clipboard?.writeText(password).catch(() => {});
+    toast('Password copied to clipboard.', 'blue');
+  };
+  return (
+    <div style={{ fontSize: 11.5, color: 'var(--mute)', display: 'flex', alignItems: 'center', gap: 6, marginTop: 3 }}>
+      <span>Password ·</span>
+      <span className="mono" style={{ color: 'var(--ink)', fontWeight: 600, letterSpacing: show ? 0.3 : 1.2 }}>
+        {show ? password : '•'.repeat(Math.min(password.length, 12))}
+      </span>
+      <button
+        type="button"
+        title={show ? 'Hide password' : 'Show password'}
+        onClick={() => setShow(!show)}
+        style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 2, display: 'flex', color: 'var(--mute-2)' }}
+      >
+        <Icon name={show ? 'eyeOff' : 'eye'} size={13} />
+      </button>
+      <button
+        type="button"
+        title="Copy password"
+        onClick={copy}
+        style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 2, display: 'flex', color: 'var(--mute-2)' }}
+      >
+        <Icon name="copy" size={13} />
+      </button>
     </div>
   );
 }
@@ -1379,6 +1468,9 @@ function EmployeeDrawer({ emp, onClose, toast, policy, onSaved }: any) {
               <div style={{ fontSize: 11.5, color: 'var(--mute)' }}>
                 Username · <span className="mono">{username}</span>
               </div>
+              {/* Directory "view password" — HR sees/copies the CURRENT password
+                  (the plaintext mirror). Copy it and log in as this employee. */}
+              <DrawerPasswordRow key={emp.id} password={emp.password || null} toast={toast} />
             </div>
             <button className="btn btn-primary sm" onClick={() => { setPwOutcome(null); setPwOpen(true); }}>
               <Icon name="key" size={13} />
@@ -1580,10 +1672,13 @@ export default function EmployeeDashboardPage() {
     (async () => {
       try {
         const headers = getAuthHeaders();
-        const [empRes, reqRes, logRes] = await Promise.all([
+        const [empRes, reqRes, logRes, credRes] = await Promise.all([
           fetch(apiUrl('/api/employees?limit=100'), { headers }),
           fetch(apiUrl('/api/employees/update-requests?scope=all&limit=8'), { headers }),
           fetch(apiUrl('/api/super-admin/audit-logs?module=employees&limit=8'), { headers }).catch(() => null),
+          // Directory "view password" — the credentials route is HR/admin-gated
+          // and returns the plaintext mirror (User.displayPassword) per employee.
+          fetch(apiUrl('/api/employees/credentials?limit=100'), { headers }).catch(() => null),
         ]);
 
         const empJson = empRes.ok ? await empRes.json().catch(() => ({})) : {};
@@ -1593,9 +1688,26 @@ export default function EmployeeDashboardPage() {
           const logJson = await logRes.json().catch(() => ({}));
           auditLogs = Array.isArray(logJson.logs) ? logJson.logs : [];
         }
+        // passwordByDbId: Employee row id -> the current plaintext password the
+        // employee logs in with (null/absent when no credential was issued yet).
+        const passwordByDbId: Record<string, string> = {};
+        if (credRes && credRes.ok) {
+          const credJson = await credRes.json().catch(() => ({}));
+          for (const c of (Array.isArray(credJson.employees) ? credJson.employees : [])) {
+            if (c?.id && typeof c?.password === 'string' && c.password) {
+              passwordByDbId[String(c.id)] = c.password;
+            }
+          }
+        }
 
         if (cancelled) return;
-        const empList: any[] = Array.isArray(empJson.employees) ? empJson.employees.map(mapEmployee) : [];
+        const empList: any[] = Array.isArray(empJson.employees)
+          ? empJson.employees.map((e: any) => ({
+              ...mapEmployee(e),
+              // keyed by the Employee ROW id (the same id credentials POST uses)
+              password: passwordByDbId[String(e.id)] || null,
+            }))
+          : [];
         const reqList: any[] = Array.isArray(reqJson.requests)
           ? reqJson.requests.map(mapRequest)
           : [];
