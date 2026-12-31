@@ -1913,6 +1913,29 @@ export async function PATCH(req: NextRequest) {
         );
       }
 
+      // ─── DECISION PRECONDITION (upfront, every path) ──────────────────
+      // A final decision can only be recorded on a COMPLETED interview
+      // (same rule the decision service enforces at execution time). Check
+      // it BEFORE a recruiter decision is routed into the approval chain so
+      // approvers never waste sign-offs on a request that cannot execute
+      // (BUG-INT-001: requests on cancelled/scheduled interviews sailed
+      // through all tiers and then failed at execution).
+      const ivStatusRow = (await db.$queryRawUnsafe(
+        `SELECT "status" FROM "Interview" WHERE "id" = $1 LIMIT 1`, id,
+      )) as any[];
+      if (!ivStatusRow[0]) {
+        return NextResponse.json({ error: 'Interview not found' }, { status: 404, headers: corsHeaders() });
+      }
+      if (String(ivStatusRow[0].status || '') !== 'completed') {
+        return NextResponse.json(
+          {
+            error: `Interview must be in 'completed' status before a final decision can be recorded. Current status: '${ivStatusRow[0].status}'. Use "Mark Completed" first.`,
+            code: 'INTERVIEW_NOT_COMPLETED',
+          },
+          { status: 409, headers: corsHeaders() },
+        );
+      }
+
       // ─── DYNAMIC FEEDBACK APPROVAL (user requirement) ─────────────────
       // A recruiter/recruiter_admin cannot take the decision directly: their
       // decision request is routed into the dynamically configured feedback
