@@ -1,9 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { FiCalendar, FiCheck, FiCheckCircle, FiClock, FiLock, FiMapPin, FiUsers } from 'react-icons/fi';
+import { FiCalendar, FiCheck, FiCheckCircle, FiClock, FiMapPin, FiUsers } from 'react-icons/fi';
 import CandidatePortalNav, { fetchPortalState, getPortalHeaders, type PortalState } from '@/components/candidate-portal/CandidatePortalNav';
 
 type Data = {
@@ -41,17 +40,16 @@ export default function CandidateOnboardingPage(){
         ['Company email',!!data.companyEmail,data.companyEmail||'Available after joining'],
         ['Employee ID',!!data.employeeId&&!data.employeeId.startsWith('PROV-'),data.employeeId||'Assigned after final activation'],
       ].map(([label,done,note])=><div key={String(label)} className="flex items-center gap-3 rounded-xl bg-slate-50 p-2.5"><span className={`flex h-6 w-6 items-center justify-center rounded-full ${done?'bg-emerald-100 text-emerald-700':'bg-amber-100 text-amber-700'}`}>{done?<FiCheck/>:<FiClock/>}</span><div><p className="text-sm font-semibold">{String(label)}</p><p className="text-[10px] text-slate-500">{String(note)}</p></div><span className={`ml-auto rounded-full px-2 py-1 text-[10px] font-bold ${done?'bg-emerald-100 text-emerald-700':'bg-amber-100 text-amber-700'}`}>{done?'Complete':'Pending'}</span></div>)}</div></div>
-      <div className="grid grid-cols-2 gap-3"><Link href="/candidate-portal/attendance" className="contents"><AccessCard title="Attendance" active text={joined?'Attendance access is active.':'Access enabled — records start from joining.'}/></Link><Link href="/candidate-portal/leave" className="contents"><AccessCard title="Leave" active text={joined?'Leave balances and requests are active.':'Access enabled — balances activate from joining.'}/></Link></div></div>
+      <div className="rounded-xl border border-slate-200 bg-white p-3 text-[11px] text-slate-500"><span className="font-bold text-slate-700">Leave &amp; Attendance:</span> available in the HRMS employee portal once you are hired — view-only until your BGV passes, full access afterwards.</div></div>
       <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"><h2 className="mb-4 flex items-center gap-2 font-bold"><FiUsers className="text-emerald-700"/> Access Timeline</h2><div className="space-y-3">{[
         ['Candidate Portal',true,'Recruitment access'],
         ['Preboarding Complete',!!state?.preboarding?.submittedAt,'Profile and documents submitted'],
         ['BGV Passed',bgvPassed,'Background verification decision'],
-        ['Joined',joined,'Attendance and leave become available'],
+        ['Joined',joined,'HRMS employee portal access activates'],
         ['Full Employee Access',active,'Employee ID and complete HRMS access'],
       ].map(([label,done,note],index)=><div key={String(label)} className="flex gap-3"><div className="flex flex-col items-center"><span className={`flex h-7 w-7 items-center justify-center rounded-full ${done?'bg-emerald-600 text-white':'border-2 border-slate-300 text-slate-400'}`}>{done?<FiCheck/>:index+1}</span>{index<4&&<span className={`h-7 w-0.5 ${done?'bg-emerald-300':'bg-slate-200'}`}/>}</div><div><p className="text-sm font-semibold">{String(label)}</p><p className="text-[10px] text-slate-500">{String(note)}</p></div></div>)}</div></div>
     </section>
   </div></main></div>
 }
 function Tile({icon,label,value}:{icon:React.ReactNode;label:string;value:string}){return <div className="flex items-center gap-3 rounded-2xl border border-slate-200 bg-white p-3 shadow-sm"><span className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-50 text-xl text-emerald-700">{icon}</span><div><p className="text-[10px] uppercase text-slate-400">{label}</p><p className="font-bold">{value}</p></div></div>}
-function AccessCard({title,active,text}:{title:string;active:boolean;text:string}){return <div className={`rounded-2xl border p-3 ${active?'border-emerald-200 bg-emerald-50':'border-slate-200 bg-white'}`}><div className="flex items-center gap-2 font-bold">{active?<FiCheckCircle className="text-emerald-700"/>:<FiLock className="text-slate-400"/>}{title}</div><p className="mt-1 text-[11px] text-slate-500">{text}</p></div>}
 

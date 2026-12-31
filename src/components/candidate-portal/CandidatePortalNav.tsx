@@ -4,8 +4,8 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
-  FiBell, FiBriefcase, FiCalendar, FiCheckSquare, FiDroplet, FiFileText, FiGrid,
-  FiChevronDown, FiLogOut, FiMonitor, FiSearch, FiShield, FiUser, FiUsers,
+  FiBell, FiBriefcase, FiCalendar, FiCheckSquare, FiFileText, FiGrid,
+  FiChevronDown, FiLogOut, FiSearch, FiShield, FiUser, FiUsers,
 } from 'react-icons/fi';
 
 export interface PortalPreboardingInfo {
@@ -92,8 +92,9 @@ export default function CandidatePortalNav({ state, active }: { state: PortalSta
     { key: 'offers', label: 'Offers', href: '/candidate-portal/offers', icon: FiFileText, show: true },
     { key: 'preboarding', label: 'Preboarding', href: '/candidate-portal/preboarding', icon: FiCheckSquare, show: hasPreboarding },
     { key: 'documents', label: 'Documents & BGV', href: '/candidate-portal/documents', icon: FiShield, show: hasPreboarding },
-    { key: 'leave', label: 'Leave', href: '/candidate-portal/leave', icon: FiDroplet, show: hasPreboarding },
-    { key: 'attendance', label: 'Attendance', href: '/candidate-portal/attendance', icon: FiMonitor, show: hasPreboarding },
+    // Leave & Attendance were removed from the candidate portal (QA 2026-12):
+    // candidates get them in the HRMS employee portal once hired — view-only
+    // until BGV passes, then full access (see src/lib/bgv-access.ts).
     { key: 'onboarding', label: 'Onboarding', href: '/candidate-portal/onboarding', icon: FiUsers, show: onboardingReady },
     { key: 'profile', label: 'My Profile', href: '/candidate-portal/profile', icon: FiUser, show: true },
     { key: 'jobs', label: 'Browse Jobs', href: '/careers', icon: FiSearch, show: true },
