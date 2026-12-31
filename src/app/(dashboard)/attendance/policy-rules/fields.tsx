@@ -85,6 +85,7 @@ export function TextInput({
   onChange,
   placeholder,
   type = 'text',
+  min,
   error,
   disabled,
 }: {
@@ -92,6 +93,7 @@ export function TextInput({
   onChange: (v: string) => void;
   placeholder?: string;
   type?: string;
+  min?: string;
   error?: boolean;
   disabled?: boolean;
 }) {
@@ -100,6 +102,7 @@ export function TextInput({
       type={type}
       value={value}
       placeholder={placeholder}
+      min={min}
       disabled={disabled}
       onChange={(e) => onChange(e.target.value)}
       className={inputCls + (error ? ' border-red-400' : '')}

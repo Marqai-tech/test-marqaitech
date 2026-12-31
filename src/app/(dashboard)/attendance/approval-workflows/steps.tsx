@@ -687,7 +687,9 @@ function AddProxyModal({
             <TextInput type="date" value={startDate} onChange={setStartDate} error={!!formErrors.startDate} />
           </Field>
           <Field label="End date *" required error={formErrors.endDate}>
-            <TextInput type="date" value={endDate} onChange={setEndDate} error={!!formErrors.endDate} />
+            {/* BUG_049: the End date picker cannot offer dates before the
+             * chosen start — the inversion is prevented at entry time. */}
+            <TextInput type="date" value={endDate} onChange={setEndDate} min={startDate} error={!!formErrors.endDate} />
           </Field>
         </div>
 

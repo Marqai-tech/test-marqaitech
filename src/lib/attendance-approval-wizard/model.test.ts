@@ -479,7 +479,8 @@ test("BUG_047: a complete valid Add Proxy form always enables the button; every 
   assert.equal(validateProxyForm({ approverPerson: "emp-bharath", proxyPerson: "emp-bharath", startDate: iso(1), endDate: iso(5) }).proxy, "Proxy must be different from approver");
   assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "", endDate: "" }).startDate, "Start date is required");
   assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "", endDate: "" }).endDate, "End date is required");
-  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(5), endDate: iso(1) }).endDate, "End date must be after start date");
+  /* BUG_049 tightened the wording to the exact QA message */
+  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(5), endDate: iso(1) }).endDate, "End date must be after Start date");
 });
 
 test("BUG_048: the same person as approver and proxy is blocked with the QA's exact message", () => {
@@ -500,6 +501,28 @@ test("BUG_048: the same person as approver and proxy is blocked with the QA's ex
   /* different people keep passing */
   const diff = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) });
   assert.deepEqual(Object.keys(diff), []);
+});
+
+test("BUG_049: an inverted window (end before start) is blocked with the QA's exact message", () => {
+  const iso = (offsetDays: number): string => {
+    const dt = new Date();
+    dt.setUTCDate(dt.getUTCDate() + offsetDays);
+    return dt.toISOString().slice(0, 10);
+  };
+
+  /* QA: Start 08-12-2026, End 02-12-2026 → blocked with the message */
+  const inverted = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-02" });
+  assert.equal(inverted.endDate, "End date must be after Start date");
+  assert.deepEqual(Object.keys(inverted), ["endDate"]);
+
+  /* equal window (same day) stays valid — same-day hand-over is the
+   * modal's default */
+  const sameDay = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(0), endDate: iso(0) });
+  assert.deepEqual(Object.keys(sameDay), []);
+
+  /* a proper future window stays valid */
+  const ok = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) });
+  assert.deepEqual(Object.keys(ok), []);
 });
 
 test("validateAll aggregates every step error", () => {

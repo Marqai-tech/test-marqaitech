@@ -448,7 +448,10 @@ export interface ProxyFormErrors {
  * every failing rule explains itself instead of silently greying the
  * button.
  * BUG_048: the same person in both fields is blocked with the exact QA
- * message — 'Proxy must be different from approver'. */
+ * message — 'Proxy must be different from approver'.
+ * BUG_049: an inverted window is blocked with the exact QA message —
+ * 'End date must be after Start date' (equal start/end stays valid: a
+ * same-day hand-over is legitimate and is the modal's default). */
 export function validateProxyForm(v: ProxyFormValues): ProxyFormErrors {
   const errors: ProxyFormErrors = {};
   if (!v.approverPerson.trim()) errors.approver = "Approver is required";
@@ -460,7 +463,7 @@ export function validateProxyForm(v: ProxyFormValues): ProxyFormErrors {
     if (!v.startDate) errors.startDate = "Start date is required";
     if (!v.endDate) errors.endDate = "End date is required";
   } else if (v.endDate < v.startDate) {
-    errors.endDate = "End date must be after start date";
+    errors.endDate = "End date must be after Start date";
   }
   return errors;
 }
