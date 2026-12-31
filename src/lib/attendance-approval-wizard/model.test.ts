@@ -215,6 +215,21 @@ test("BUG_034: a level without an approver cannot be saved — 'Approver is requ
   assert.equal(validateStep("hierarchy", appendLevel(d, blank)).ok, false);
 });
 
+test("BUG_037: a level with every action unticked cannot be saved — at least one action required", () => {
+  const d = createDefaultApprovalDraft();
+  d.levels[0]!.approverRole = "reporting_manager";
+  const noActions: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2", actions: [] };
+  // the popup's Save guard rejects it
+  assert.equal(validateLevel(noActions).actions, "Select at least one available action");
+  // one ticked action is enough (any of the three)
+  assert.equal(validateLevel({ ...noActions, actions: ["approve"] }).actions, undefined);
+  assert.equal(validateLevel({ ...noActions, actions: ["recommend"] }).actions, undefined);
+  // a fully guarded level passes both the popup guard and the step validation
+  const ok = validateLevel({ ...noActions, actions: ["approve", "reject"] });
+  assert.deepEqual(Object.keys(ok), []);
+  assert.equal(validateStep("hierarchy", appendLevel(d, { ...noActions, actions: ["approve", "reject"] })).ok, true);
+});
+
 test("step validation: at least one request type required", () => {
   const d = createDefaultApprovalDraft();
   (d.levels[0] as ApprovalLevelDraft).approverRole = "reporting_manager";

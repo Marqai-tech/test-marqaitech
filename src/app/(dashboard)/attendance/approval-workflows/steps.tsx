@@ -360,7 +360,9 @@ function EditLevelModal({
               Mandatory level
             </label>
           </div>
-          {err('actions') ? <p className="text-xs text-red-600 mt-1.5">{err('actions')}</p> : null}
+          {err('actions') || levelErrors.actions ? (
+            <p className="text-xs text-red-600 mt-1.5">{err('actions') || levelErrors.actions}</p>
+          ) : null}
         </div>
 
         <div className="flex items-center justify-end gap-3 mt-6 pt-4 border-t border-slate-100">

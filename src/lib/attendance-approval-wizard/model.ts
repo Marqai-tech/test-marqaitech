@@ -329,10 +329,13 @@ export interface LevelFieldErrors {
 
 /** BUG_034: field errors for one level, checked by the edit popup's
  * "Save level" button — a level must not enter the wizard draft with an
- * empty Approver ("Select Approver"). Empty object = level is saveable. */
+ * empty Approver ("Select Approver"). Empty object = level is saveable.
+ * BUG_037: an all-unticked actions list is equally unsaveable — at least
+ * one of Approve / Reject / Recommend must remain. */
 export function validateLevel(l: ApprovalLevelDraft): LevelFieldErrors {
   const errors: LevelFieldErrors = {};
   if (!l.approverRole.trim()) errors.approverRole = "Approver is required";
+  if (!l.actions.length) errors.actions = "Select at least one available action";
   return errors;
 }
 
