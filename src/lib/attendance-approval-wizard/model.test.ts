@@ -354,6 +354,39 @@ test("simulateRouting: escalation scenario records the escalated approver", () =
   assert.ok(esc, "escalation step missing");
 });
 
+test("BUG_033: preview, finish and save consume the edited draft levels (no blueprint leakage)", () => {
+  /* QA's starting point was the engine blueprint chain (no tenant row):
+   * L1 'Reporting Manager' → L2 'HR Administrator'. */
+  const d = createDefaultApprovalDraft();
+  d.levels = [
+    { ...d.levels[0]!, title: "Reporting Manager", approverRole: "reporting_manager" },
+    { ...d.levels[0]!, title: "HR Administrator", approverRole: "hr_admin" },
+  ];
+  /* QA edits both levels (popup → Save level → wizard draft) */
+  d.levels[0]!.title = "Edited L1 — Team Lead";
+  d.levels[0]!.approverRole = "department_head";
+  d.levels[1]!.title = "Edited L2 — HR Business Partner";
+  d.levels[1]!.approverRole = "project_manager";
+
+  /* Step 4 preview names the edited chain, never the stale blueprint */
+  const preview = simulateRouting(d, "normal");
+  assert.ok(preview.some((s) => s.kind === "level" && s.text.startsWith("Edited L1 — Team Lead approves")));
+  assert.ok(preview.some((s) => s.kind === "level" && s.text.startsWith("Edited L2 — HR Business Partner approves")));
+  assert.ok(!preview.some((s) => s.text.includes("Reporting Manager approves")));
+  assert.ok(!preview.some((s) => s.text.includes("HR Administrator approves")));
+
+  /* Finish/Save payload carries the edited levels with sequential numbers */
+  const payload = buildSavePayload(d);
+  assert.deepEqual(payload.levels.map((l) => l.label), ["Edited L1 — Team Lead", "Edited L2 — HR Business Partner"]);
+  assert.deepEqual(payload.levels.map((l) => l.actorType), ["department_head", "project_manager"]);
+  assert.deepEqual(payload.levels.map((l) => l.level), [1, 2]);
+
+  /* Leave & return: the saved config reloads as the edited chain */
+  const reloaded = draftFromSaved(payload);
+  assert.deepEqual(reloaded.levels.map((l) => l.title), ["Edited L1 — Team Lead", "Edited L2 — HR Business Partner"]);
+  assert.deepEqual(reloaded.levels.map((l) => l.approverRole), ["department_head", "project_manager"]);
+});
+
 test("simulateRouting: fallback/delegation scenario routes via the proxy", () => {
   const d = createDefaultApprovalDraft();
   (d.levels[0] as ApprovalLevelDraft).approverRole = "reporting_manager";
