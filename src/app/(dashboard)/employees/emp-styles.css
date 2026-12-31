@@ -712,3 +712,58 @@ fieldset.xf.off .inp,fieldset.xf.off .locked{background:#f3f5f4}
 .emp-colsel>summary:hover{background:#f6f8f7}
 .emp-colsel-pop{position:absolute;top:38px;right:0;z-index:60;min-width:210px;background:#fff;border:1px solid var(--bd,#e5e7eb);border-radius:10px;box-shadow:0 18px 40px -18px rgba(15,23,42,.35);padding:10px;display:grid;gap:8px}
 .emp-colsel-pop .chk{display:flex;align-items:center;gap:8px;font-size:12px;cursor:pointer;white-space:nowrap}
+
+/* ─── Employee Reports — DB-driven rebuild (scoped under .rep-page) ─── */
+button.rcard{appearance:none;-webkit-appearance:none;font-family:inherit;color:inherit;text-align:left;width:100%}
+button.rcard:focus-visible,button.exp:focus-visible{outline:2px solid var(--g2);outline-offset:2px}
+button.exp{appearance:none;-webkit-appearance:none;font-family:inherit;line-height:inherit}
+button.exp:disabled{opacity:.5;cursor:not-allowed}
+.rep-details{scroll-margin-top:84px}
+.rep-filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.rep-date{width:150px;height:34px}
+.rep-section{margin-top:18px}
+.rep-section h4{margin:0 0 10px;font-size:13px;font-weight:700}
+.rep-scroll{max-height:420px;overflow:auto;border:1px solid var(--bd2);border-radius:10px}
+.rep-scroll .tbl th{position:sticky;top:0;z-index:1;background:#f8faf9}
+.rep-scroll::-webkit-scrollbar{width:8px;height:8px}
+.rep-scroll::-webkit-scrollbar-thumb{background:#cbd5d1;border-radius:8px}
+.rep-scroll::-webkit-scrollbar-track{background:transparent}
+.rep-empty{text-align:center;color:var(--mu);padding:28px 16px!important}
+.rep-share{min-width:140px}
+.rep-chart{border:1px solid var(--bd2);border-radius:10px;padding:4px 0 0;background:#fbfcfc}
+.rep-legend{display:flex;gap:16px;padding:8px 20px 0;font-size:11px;color:var(--mu)}
+.rep-legend span{display:inline-flex;align-items:center;gap:6px}
+.rep-legend i{width:10px;height:10px;border-radius:3px;display:inline-block}
+.rep-legend i.a,.rep-legend i.d{background:var(--g2)}.rep-legend i.b{background:#f87171}
+.rep-bars{gap:18px;padding:6px 16px 0;overflow-x:auto;min-height:160px}
+.rep-bars .jl-col{min-width:44px}
+.rep-val{font-size:11px;font-weight:700;color:var(--tx);padding-bottom:0}
+.rep-net{font-size:10.5px;color:var(--mu);padding-bottom:0}
+.rep-net.pos{color:#15803d}.rep-net.neg{color:#b91c1c}
+.rep-note{display:flex;align-items:center;gap:6px;margin:14px 0 0;padding:8px 12px;border-radius:8px;background:#fffbeb;color:#92400e;font-size:12px}
+.rep-foot{margin-top:14px;padding-top:10px;border-top:1px dashed var(--bd2)}
+.rep-skel-block{border-radius:10px;background:linear-gradient(90deg,#eef2f0 25%,#f6f8f7 50%,#eef2f0 75%);background-size:200% 100%;animation:shimmer 1.4s linear infinite;margin-bottom:4px}
+.rep-retrying{display:flex;align-items:center;gap:8px;margin-bottom:12px;padding:8px 12px;border-radius:8px;background:#eff6ff;color:#1e40af;font-size:12px}
+.rep-error{display:flex;align-items:center;gap:14px;padding:18px;border:1px solid #fecaca;background:#fef2f2;border-radius:12px;color:#7f1d1d}
+.rep-error p{margin:4px 0 0;font-size:12.5px;color:#b91c1c}
+.rep-error-ic{width:36px;height:36px;border-radius:10px;background:#fee2e2;display:flex;align-items:center;justify-content:center;flex:none}
+.rep-page .rgrid{grid-template-columns:repeat(4,minmax(0,1fr))}
+.rep-page .stats4{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media (max-width:1200px){.rep-page .rgrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:900px){.rep-page .stats4{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:640px){
+  .rep-page .rgrid,.rep-page .stats4{grid-template-columns:minmax(0,1fr)}
+  .rep-details .card-h{flex-wrap:wrap}
+  .rep-filters{width:100%}
+  .rep-filters .sel{flex:1 1 150px}
+  .rep-filters .rep-date{flex:1 1 130px;width:auto}
+  .rep-page .ph{flex-wrap:wrap}
+}
+@media print{
+  body *{visibility:hidden}
+  .rep-print,.rep-print *{visibility:visible}
+  .rep-print{position:absolute;left:0;top:0;width:100%;margin:0}
+  .rep-filters,.rep-page .ph,.rep-page .rgrid{display:none!important}
+  .rep-scroll{max-height:none;overflow:visible;border:0}
+  .rep-card{border:0;box-shadow:none}
+}
