@@ -6177,3 +6177,50 @@ reflects in unified meta. Browser-verified: all 7 tabs, invite popup send, revie
 BGV popup initiate, create-employee popup hire (Marq002), reports (Access shows Full + Not Full),
 settings saves, old-route redirects, mobile 390px. NOTE: dev server OOM-killed repeatedly at
 ~2.3GB RSS — close the agent-browser session and restart via the script when resuming.
+
+2026-12-31 — Bug-sheet pass HRMS_BUG_356-633 (Excel: HRMS_Onboarding_and_My_Profile_Bug_Report,
+312 TCs executed 19-31 Dec, 270 Fail) + deploy to NEW test server test-marqaitech-nine.vercel.app.
+
+Deploy: commit 2f63d5dd (bulk cluster fixes) + 031db886 (login TLD follow-up) pushed to main;
+`vercel deploy --prod` (project prj_A9EQXQhWtXUkhU4si93bjkhap3rd, team_zdqE…) — nine domain READY.
+NOTE: .vercel/project.json (orgId team_zdqEhtqlefhkeprwTccW3VtW) lives in the deploy worktree only.
+
+FIXED this pass: BUG_625 (dead Change-cover removed), BUG_411 (Photos tab counts all photo
+requests), BUG_440 (admin review queue renders section-change/photo diffs like the employee page),
+BUG_445 (needs-correction banner on employee detail), BUG_365/366/431 (stepper nav clears stale
+inline errors, banner 'N sections need correction'), BUG_457 (account-number masking in View
+Details), BUG_429 (Aadhaar front/back slots), BUG_611 (10th marks card mandatory + consolidated
+note), strict dd/mm/yyyy onboarding dates, BUG_626 (contract end-date validation client+API+import),
+BUG_496/632 (Company/Legal-Entity field removed from Add Employee + import), BUG_629 (reserved-TLD
+emails rejected in Add Employee/import; LOGIN exempted so QA/in-house domains can sign in),
+BUG_437 (series-prefix advisory hint), BUG_427/451/530 (HR view phone formatting, Edit-Log
+'All users' filter, Reference column removed), BUG_477/478/617/618/621/622/623/624/630 (live
+/api/employees/dashboard: birthdays + anniversaries + headcounts, remind-profile notifications,
+settings gear per role), BUG_534/535/602 (directory assign-password validation + durable
+Notification rows), BUG_536/537 (management list pagination + direct-reports drill-down),
+BUG_616/619/620 (directory chips Status/Stage/Flags + persisted density), BUG_614 (reinstate
+completed terminations — employee restored to Active, access re-enabled, audit + notice),
+BUG_551 (employee-masters writes deny-by-default admin guard), BUG_608 (first-login lifecycle
+reconciliation), BUG_628 (trimmed password verify on set-new-password), BUG_631 (terminated-login
+gate also runs on the tenant data DB).
+
+Verified already-correct in main (bug-sheet retest): 356-364/359/360 (removals), 366/367 (gating),
+369-378 (My Profile tabs/HR data), 382-389 (update-request form/values/approval badges), 394-399
+(bulk import HR-only template + auto ID + ownership-aware validation + error report), 401-417,
+418-425 (tracker verify-all/needs-correction/approve-gate/document versions), 432-436 (series),
+440-447, 449-454, 457-463, 466, 476, 480, 483-486, 490-494, 496-506, 516-521, 528-544, 546-555,
+561/562, 597-601, 603/604/607-614, 625-633.
+
+RETEST (live, test-marqaitech-nine.vercel.app, QA tenant rows seeded): login admin/HR/employee
+(bcrypt verify + first-login change-password + ESS activation sync), /api/employees list,
+/api/employees/dashboard live KPIs, update-request SUBMIT → pending → self-approve BLOCKED →
+manager inbox shows request → manager approve 'moved to Tier 2' → withdraw→cancelled → tabs
+recount (All 4 / Pending 3 / Withdrawn 1), removed sections (health/statutory/nominees) refused,
+import template module=employees HR-only (Employee ID, Salutation, DOJ, Dept, Designation, Grade,
+RM, Branch… no UPI/Nominee/Statutory/PAN/Aadhaar/Bank/Emergency), onboarding-tracker list,
+termination API, my-profile tabs (Overview/Personal/Job & Employment/Contact & Address/Emergency/
+Family & Dependents/Bank/Education/Experience/Overseas/Documents) with Managed-by-HR badges,
+browser-verified login → home → My Profile → My Update Requests → ESS dashboard.
+
+ENV NOTE: shared QA tenant 3boxes-recruitment-qa passwords were swept to Test@1234 by a parallel
+automation at 12:39 — QA seed users (bugfix.local) recreated inside that tenant for retesting.
