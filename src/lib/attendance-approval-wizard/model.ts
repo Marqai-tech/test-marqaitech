@@ -318,6 +318,29 @@ export function levelActionsLabel(actions: string[], commentMandatory: boolean):
 
 /* ─── proxy status (screen 5 table) ─── */
 
+/** BUG_051: scope options for the Add Proxy modal — only the ACTIVE
+ * request group's own scopes (plus the universal "all"). The hardcoded
+ * list offered WFH / Hourly Permission / Gate Pass while configuring
+ * Attendance Regularisation — scopes unrelated to that workflow. */
+export function proxyScopeOptions(group: AwGroupKey): { value: string; label: string }[] {
+  const members = awGroupByKey(group).members;
+  return [
+    { value: 'all', label: 'All attendance request types' },
+    ...members.map((m) => ({
+      value: m.toLowerCase(),
+      label: AW_REQUEST_TYPES.find((t) => t.value === m)?.label ?? String(m).replace(/_/g, ' '),
+    })),
+  ];
+}
+
+/** BUG_051: display label for a committed proxy row's scope value —
+ * request-type labels instead of the raw snake_case value. */
+export function proxyScopeLabel(v: string): string {
+  if (v === 'all') return 'All attendance request types';
+  const hit = AW_REQUEST_TYPES.find((t) => t.value.toLowerCase() === v.toLowerCase());
+  return hit ? hit.label : v;
+}
+
 export function proxyStatusFor(
   start: string | null | undefined,
   end: string | null | undefined,

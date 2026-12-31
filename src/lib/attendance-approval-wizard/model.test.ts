@@ -37,6 +37,8 @@ import {
   draftFromSaved,
   simulateRouting,
   validateProxyForm,
+  proxyScopeOptions,
+  proxyScopeLabel,
   type ApprovalLevelDraft,
   type ProxyDraft,
 } from "./model.ts";
@@ -835,4 +837,39 @@ test("draft summary exposes the audit principle text", () => {
   const d = createDefaultApprovalDraft();
   const back = draftFromSaved(buildSavePayload(d) as unknown as Record<string, unknown>);
   assert.equal(back.auditNote, "Single history per request — approve/reject once per level; audit appended on every state change.");
+});
+
+/* ─────────────────────── BUG_051: proxy scope options ─────────────────────── */
+
+test("BUG_051: Add Proxy scope options are only the active group's scopes", () => {
+  const reg = proxyScopeOptions("REGULARIZATION");
+  assert.deepEqual(reg, [
+    { value: "all", label: "All attendance request types" },
+    { value: "regularization", label: "Attendance Regularisation" },
+  ]);
+  /* the UNIFIED member types are unrelated to regularisation — they must
+   * not appear in its proxy scope dropdown. */
+  assert.ok(!reg.some((o) => o.value === "wfh"));
+  assert.ok(!reg.some((o) => o.value === "hourly_permission"));
+  assert.ok(!reg.some((o) => o.value === "gate_pass"));
+  assert.ok(!reg.some((o) => /hourly permission/i.test(o.label)));
+
+  const od = proxyScopeOptions("ON_DUTY");
+  assert.deepEqual(od.map((o) => o.value), ["all", "on_duty"]);
+  assert.ok(!od.some((o) => o.value === "hourly_permission"));
+
+  /* the unified group legitimately covers its own member scopes. */
+  const unified = proxyScopeOptions("UNIFIED");
+  assert.deepEqual(unified.map((o) => o.value), [
+    "all", "wfh", "hourly_permission", "gate_pass", "holiday_work", "comp_off",
+  ]);
+});
+
+test("BUG_051: proxy scope values display their request-type labels", () => {
+  assert.equal(proxyScopeLabel("all"), "All attendance request types");
+  assert.equal(proxyScopeLabel("regularization"), "Attendance Regularisation");
+  assert.equal(proxyScopeLabel("hourly_permission"), "Hourly Permission");
+  assert.equal(proxyScopeLabel("holiday_work"), "Holiday Work");
+  /* unknown scope values pass through untouched. */
+  assert.equal(proxyScopeLabel("custom-scope"), "custom-scope");
 });

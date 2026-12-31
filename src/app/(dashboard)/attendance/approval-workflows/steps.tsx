@@ -30,10 +30,13 @@ import {
   availabilitySourceLabel,
   hrFallbackRecipientLabel,
   nextLevelNumber,
+  proxyScopeOptions,
+  proxyScopeLabel,
   simulateRouting,
   validateLevel,
   validateProxyForm,
   type AwScenario,
+  type AwGroupKey,
   type AwStep,
   type ApprovalLevelDraft,
   type ApprovalWorkflowDraft,
@@ -559,9 +562,11 @@ export function StepAvailability(p: AwStepProps) {
         </div>
       </Card>
 
-      {/* Add Proxy modal (screen 6) */}
+      {/* Add Proxy modal (screen 6) — BUG_051: the scope dropdown derives
+       * from the active request group, so only that group's scopes appear. */}
       {showAdd ? (
         <AddProxyModal
+          group={draft.group}
           scope={scope}
           saving={proxySaving}
           onClose={() => setShowAdd(false)}
@@ -611,7 +616,8 @@ function ProxyRow({ px, error, onDelete }: { px: ProxyDraft; error?: string; onD
         {fmtShort(px.startDate)} – {fmtShort(px.endDate)}
       </td>
       <td className="px-4 py-3">
-        <span className="text-xs text-slate-600">{px.scope === 'all' ? 'All attendance request types' : px.scope}</span>
+        {/* BUG_051: request-type labels instead of the raw scope value. */}
+        <span className="text-xs text-slate-600">{proxyScopeLabel(px.scope)}</span>
       </td>
       <td className="px-4 py-3">
         <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold uppercase ${color}`}>
@@ -635,11 +641,14 @@ const fmtShort = (s: string): string => {
 /* screen 6 — "Add proxy" modal: approver + proxy details with org/dept/grade
  * scope pickers on both sides, start/end dates and the scope dropdown */
 function AddProxyModal({
+  group,
   scope,
   saving,
   onClose,
   onSubmit,
 }: {
+  /* BUG_051: the active request group drives the scope options. */
+  group: AwGroupKey;
   scope: AwScopeOptions;
   saving?: boolean;
   onClose: () => void;
@@ -697,16 +706,12 @@ function AddProxyModal({
 
         <div className="mt-4">
           <Field label="Scope">
+            {/* BUG_051: only the active group's scopes — "Hourly Permission"
+             * no longer appears while configuring Attendance Regularisation. */}
             <SelectInput
               value={scopeSel}
               onChange={setScopeSel}
-              options={[
-                { value: 'all', label: 'All attendance request types' },
-                { value: 'regularization', label: 'Regularisation' },
-                { value: 'wfh', label: 'WFH' },
-                { value: 'hourly_permission', label: 'Hourly Permission' },
-                { value: 'gate_pass', label: 'Gate Pass' },
-              ]}
+              options={proxyScopeOptions(group)}
             />
           </Field>
         </div>
