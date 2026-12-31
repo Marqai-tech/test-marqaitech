@@ -654,8 +654,9 @@ function AddProxyModal({
 
   /* BUG_047: the form explains itself — every failing rule shows its
    * message under its field, and a complete valid form always enables
-   * the Add proxy button (it can never stay grey for good data). */
-  const formErrors = validateProxyForm({ approverPerson: approver, proxyPerson: proxy, startDate, endDate });
+   * the Add proxy button (it can never stay grey for good data).
+   * BUG_050: the same `today` drives the picker's min and the validation. */
+  const formErrors = validateProxyForm({ approverPerson: approver, proxyPerson: proxy, startDate, endDate }, today);
   const canAdd = Object.keys(formErrors).length === 0;
   /* the pickers can only offer real entries when the directory loaded —
    * otherwise tell the user instead of greying the button silently. */
@@ -684,7 +685,8 @@ function AddProxyModal({
             <SelectInput value={proxy} onChange={setProxy} error={!!formErrors.proxy} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
           </Field>
           <Field label="Start date *" required error={formErrors.startDate}>
-            <TextInput type="date" value={startDate} onChange={setStartDate} error={!!formErrors.startDate} />
+            {/* BUG_050: the picker cannot offer past dates at all. */}
+            <TextInput type="date" value={startDate} onChange={setStartDate} min={today} error={!!formErrors.startDate} />
           </Field>
           <Field label="End date *" required error={formErrors.endDate}>
             {/* BUG_049: the End date picker cannot offer dates before the

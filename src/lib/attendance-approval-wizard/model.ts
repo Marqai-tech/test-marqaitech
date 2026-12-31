@@ -451,8 +451,11 @@ export interface ProxyFormErrors {
  * message — 'Proxy must be different from approver'.
  * BUG_049: an inverted window is blocked with the exact QA message —
  * 'End date must be after Start date' (equal start/end stays valid: a
- * same-day hand-over is legitimate and is the modal's default). */
-export function validateProxyForm(v: ProxyFormValues): ProxyFormErrors {
+ * same-day hand-over is legitimate and is the modal's default).
+ * BUG_050: past start dates are blocked — a NEW delegation cannot start
+ * before today. (Expired windows already in the step-2 table stay
+ * legitimate history; only the Add Proxy form rejects past dates.) */
+export function validateProxyForm(v: ProxyFormValues, todayISO: string = new Date().toISOString().slice(0, 10)): ProxyFormErrors {
   const errors: ProxyFormErrors = {};
   if (!v.approverPerson.trim()) errors.approver = "Approver is required";
   if (!v.proxyPerson.trim()) errors.proxy = "Proxy is required";
@@ -464,6 +467,11 @@ export function validateProxyForm(v: ProxyFormValues): ProxyFormErrors {
     if (!v.endDate) errors.endDate = "End date is required";
   } else if (v.endDate < v.startDate) {
     errors.endDate = "End date must be after Start date";
+  }
+  /* BUG_050: the window starts today or later — the picker's min and this
+   * guard both use the same `today`. */
+  if (v.startDate && v.startDate < todayISO) {
+    errors.startDate = "Start date cannot be in the past";
   }
   return errors;
 }

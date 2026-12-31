@@ -504,25 +504,46 @@ test("BUG_048: the same person as approver and proxy is blocked with the QA's ex
 });
 
 test("BUG_049: an inverted window (end before start) is blocked with the QA's exact message", () => {
-  const iso = (offsetDays: number): string => {
-    const dt = new Date();
-    dt.setUTCDate(dt.getUTCDate() + offsetDays);
-    return dt.toISOString().slice(0, 10);
-  };
+  /* fixed 'today' so the literal dates stay deterministically in the
+   * future — the inversion is the ONLY failing rule here (BUG_050's
+   * past-date rule has its own test). */
+  const TODAY = "2026-12-01";
 
   /* QA: Start 08-12-2026, End 02-12-2026 → blocked with the message */
-  const inverted = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-02" });
+  const inverted = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-02" }, TODAY);
   assert.equal(inverted.endDate, "End date must be after Start date");
   assert.deepEqual(Object.keys(inverted), ["endDate"]);
 
   /* equal window (same day) stays valid — same-day hand-over is the
    * modal's default */
-  const sameDay = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(0), endDate: iso(0) });
+  const sameDay = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-08" }, TODAY);
   assert.deepEqual(Object.keys(sameDay), []);
 
-  /* a proper future window stays valid */
-  const ok = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) });
+  /* a proper window stays valid */
+  const ok = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-10" }, TODAY);
   assert.deepEqual(Object.keys(ok), []);
+});
+
+test("BUG_050: past start dates are rejected — a new delegation starts today or later", () => {
+  const TODAY = "2027-01-01";
+
+  /* QA: 'Open date picker → pick a past date' (their 08→10 Dec pick while
+   * testing in late December). The form blocks the past start with a
+   * clear message and the picker's min cannot offer it in the first
+   * place. */
+  const pastStart = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-31", endDate: "2027-01-05" }, TODAY);
+  assert.equal(pastStart.startDate, "Start date cannot be in the past");
+
+  const allPast = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-10" }, TODAY);
+  assert.equal(allPast.startDate, "Start date cannot be in the past");
+
+  /* a window starting exactly today stays valid (the modal default) */
+  const todayStart = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: TODAY, endDate: "2027-01-05" }, TODAY);
+  assert.deepEqual(Object.keys(todayStart), []);
+
+  /* a future window stays valid */
+  const future = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2027-01-02", endDate: "2027-01-05" }, TODAY);
+  assert.deepEqual(Object.keys(future), []);
 });
 
 test("validateAll aggregates every step error", () => {
