@@ -143,6 +143,8 @@ export async function sendTenantEmail(
     }
 
     // 3) Environment SMTP fallback (breaker-aware) — LAST resort
+    // MAIL-SINK note: failures here FALL THROUGH to the sink below — early
+    // returns used to skip it entirely (staff mail never reached manoj23434).
     const envSettings = {
       emailIntegrationEnabled: true,
       emailProvider: 'smtp',
@@ -154,6 +156,7 @@ export async function sendTenantEmail(
       smtpFromName: process.env.SMTP_FROM_NAME,
       smtpFromAddress: process.env.SMTP_FROM_EMAIL,
     };
+    let envSmtpError = '';
     if (envSettings.smtpHost && envSettings.smtpUsername && envSettings.smtpPassword) {
       if (!isCircuitOpen(envSmtpBreaker)) {
         try {
@@ -163,17 +166,22 @@ export async function sendTenantEmail(
             return { success: true };
           }
           recordFailure(envSmtpBreaker);
-          console.warn(`[NotificationCenter] Local SMTP fallback failed (${(res as any).error})`);
-          return { success: false, error: `env SMTP: ${(res as any).error || 'failed'}` };
+          console.warn(`[NotificationCenter] Local SMTP fallback failed (${(res as any).error}) — falling through to mail sink`);
+          envSmtpError = `env SMTP: ${(res as any).error || 'failed'}`;
+          // MAIL-SINK: fall through to the sink below instead of returning —
+          // an early return here skipped the sink and staff/candidate mails
+          // never reached the manoj23434@gmail.com evidence mailbox.
         } catch (e) {
           recordFailure(envSmtpBreaker);
-          console.warn(`[NotificationCenter] Local SMTP fallback error: ${(e as Error).message}`);
-          return { success: false, error: `env SMTP error: ${(e as Error).message}` };
+          console.warn(`[NotificationCenter] Local SMTP fallback error: ${(e as Error).message} — falling through to mail sink`);
+          envSmtpError = `env SMTP error: ${(e as Error).message}`;
         }
       }
-      return { success: false, error: 'env SMTP circuit open after repeated failures' };
+      } else {
+        envSmtpError = 'env SMTP circuit open after repeated failures';
+        console.warn(`[NotificationCenter] ${envSmtpError} — falling through to mail sink`);
+      }
     }
-  }
 
   // MAIL-SINK (QA 2026-12-31): no SMTP is configured on the server and the
   // Resend key runs in sandbox mode which delivers ONLY to its account owner
@@ -194,13 +202,13 @@ export async function sendTenantEmail(
         html: params.html,
       });
       if (sinkRes.success) return { success: true, sinkRedirectedTo: MAIL_SINK_TO };
-      return { success: false, error: `mail sink (${MAIL_SINK_TO}) failed: ${(sinkRes as any).error || 'unknown'}` };
+      return { success: false, error: `${envSmtpError ? envSmtpError + '; ' : ''}mail sink (${MAIL_SINK_TO}) failed: ${(sinkRes as any).error || 'unknown'}` };
     } catch (e) {
       return { success: false, error: `mail sink error: ${(e as Error).message}` };
     }
   }
 
-  return { success: false, error: 'no email provider delivered (global sender and SMTP fallbacks all unavailable)' };
+  return { success: false, error: `${envSmtpError ? envSmtpError + '; ' : ''}no email provider delivered (global sender and SMTP fallbacks all unavailable)` };
 }
 
 // Re-export for callers that already know they want the global sender
