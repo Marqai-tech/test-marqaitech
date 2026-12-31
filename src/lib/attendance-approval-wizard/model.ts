@@ -294,6 +294,23 @@ export function escalationRecipientLabel(v: string): string {
   return ESCALATION_RECIPIENT_LABELS[v] ?? ESCALATION_RECIPIENT_LABELS.next_level!;
 }
 
+/* ─── per-level validation (edit popup Save) ─── */
+
+export interface LevelFieldErrors {
+  title?: string;
+  approverRole?: string;
+  actions?: string;
+}
+
+/** BUG_034: field errors for one level, checked by the edit popup's
+ * "Save level" button — a level must not enter the wizard draft with an
+ * empty Approver ("Select Approver"). Empty object = level is saveable. */
+export function validateLevel(l: ApprovalLevelDraft): LevelFieldErrors {
+  const errors: LevelFieldErrors = {};
+  if (!l.approverRole.trim()) errors.approverRole = "Approver is required";
+  return errors;
+}
+
 /* ─── validation ─── */
 
 const intFail = (v: unknown): boolean => v === null || v === undefined || Number.isNaN(Number(v)) || !Number.isFinite(Number(v));

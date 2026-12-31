@@ -23,6 +23,7 @@ import {
   validateAll,
   nextLevelNumber,
   appendLevel,
+  validateLevel,
   proxyStatusFor,
   escalationRecipientLabel,
   levelActionsLabel,
@@ -198,6 +199,18 @@ test("step validation: hierarchy needs approver role per non-empty level", () =>
   (d.levels[0] as ApprovalLevelDraft).approverRole = "reporting_manager";
   const v2 = validateStep("hierarchy", d);
   assert.equal(v2.ok, true);
+});
+
+test("BUG_034: a level without an approver cannot be saved — 'Approver is required'", () => {
+  const d = createDefaultApprovalDraft();
+  d.levels[0]!.approverRole = "reporting_manager";
+  const blank: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2", approverRole: "" };
+  // the popup's Save guard rejects it with QA's exact message
+  assert.equal(validateLevel(blank).approverRole, "Approver is required");
+  // a configured approver passes the guard
+  assert.equal(validateLevel({ ...blank, approverRole: "department_head" }).approverRole, undefined);
+  // and the hierarchy step still refuses the level (Next + visible error via BUG_032)
+  assert.equal(validateStep("hierarchy", appendLevel(d, blank)).ok, false);
 });
 
 test("step validation: at least one request type required", () => {
@@ -382,7 +395,7 @@ test("BUG_033: preview, finish and save consume the edited draft levels (no blue
   assert.deepEqual(payload.levels.map((l) => l.level), [1, 2]);
 
   /* Leave & return: the saved config reloads as the edited chain */
-  const reloaded = draftFromSaved(payload);
+  const reloaded = draftFromSaved(payload as unknown as Record<string, unknown>);
   assert.deepEqual(reloaded.levels.map((l) => l.title), ["Edited L1 — Team Lead", "Edited L2 — HR Business Partner"]);
   assert.deepEqual(reloaded.levels.map((l) => l.approverRole), ["department_head", "project_manager"]);
 });

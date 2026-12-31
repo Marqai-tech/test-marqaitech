@@ -27,6 +27,7 @@ import {
   escalationRecipientLabel,
   nextLevelNumber,
   simulateRouting,
+  validateLevel,
   type AwScenario,
   type AwStep,
   type ApprovalLevelDraft,
@@ -83,7 +84,10 @@ export function StepHierarchy(p: AwStepProps) {
     const n = nextLevelNumber(draft.levels);
     const level: ApprovalLevelDraft = {
       title: `Level ${n}`,
-      roleHint: 'Configured role — Department Head',
+      /* BUG_034: no fake default — the card must not claim a configured
+       * role ("Configured role — Department Head") while the Approver is
+       * still "Select Approver"; the popup blocks the save until it is set. */
+      roleHint: 'Approver not configured yet',
       approverRole: '',
       organizationId: '',
       departmentScope: 'all',
@@ -255,6 +259,11 @@ function EditLevelModal({
    * Cancel, × and the overlay close without applying anything. */
   const [edited, setEdited] = useState<ApprovalLevelDraft>(level);
   const commit = (patch: Partial<ApprovalLevelDraft>) => setEdited((e) => ({ ...e, ...patch }));
+  /* BUG_034: per-level validation runs on the Save attempt and stays live
+   * afterwards, so the user sees exactly what blocks the save (and sees
+   * it clear as the field is fixed). */
+  const [saveAttempted, setSaveAttempted] = useState(false);
+  const levelErrors = saveAttempted ? validateLevel(edited) : {};
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={onClose}>
       <div
@@ -296,12 +305,12 @@ function EditLevelModal({
               options={[ALL_GRADE, ...scope.grades]}
             />
           </Field>
-          <Field label="Approver Role / Name" required error={err('approverRole')}>
+          <Field label="Approver Role / Name" required error={err('approverRole') || levelErrors.approverRole}>
             <SelectInput
               value={edited.approverRole}
               onChange={(v) => commit({ approverRole: v })}
               options={[{ value: '', label: 'Select Approver' }, ...scope.approvers]}
-              error={!!err('approverRole')}
+              error={!!(err('approverRole') || levelErrors.approverRole)}
             />
           </Field>
           <Field label="Level behaviour" required>
@@ -360,10 +369,17 @@ function EditLevelModal({
             Cancel
           </button>
           {/* BUG_030: the temporary copy is applied to the wizard draft only
-           * here — clicking Save level. */}
+           * here — clicking Save level. BUG_034: Save level refuses to apply
+           * a level that fails per-level validation (empty Approver) and
+           * shows the message. */}
           <button
             type="button"
             onClick={() => {
+              const errs = validateLevel(edited);
+              if (Object.keys(errs).length > 0) {
+                setSaveAttempted(true);
+                return;
+              }
               onChange(edited);
               onClose();
             }}
