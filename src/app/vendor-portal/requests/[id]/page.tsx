@@ -56,6 +56,7 @@ interface CaseData {
 
 const RESULTS = ['Clear', 'Discrepancy Found', 'Unable to Verify'] as const;
 const WORKABLE = ['assigned', 'in_progress', 'rework_required'];
+const TERMINAL = ['approved_by_hr', 'rejected_by_hr', 'cancelled'];
 
 const STATUS_META: Record<string, { label: string; chip: string }> = {
   awaiting_assignment: { label: 'Awaiting Assignment', chip: 'bg-amber-100 text-amber-800' },
@@ -817,7 +818,10 @@ function ReportTab({ data, canWork, canSubmitReport, allCompleted, reworkBlocks,
       ) : (
         <div className="bg-white border rounded-xl p-4 text-sm text-slate-600 flex items-center gap-2">
           <FiInfo className="text-slate-400" />
-          {canSubmitReport ? 'Complete all checks, then submit from this tab.' : 'Assign this case to an investigator before uploading or submitting a report.'}
+          {/* BUG-BGV-003: closed cases are not "unassigned" — show the right guidance. */}
+          {data && TERMINAL.includes(data.status)
+            ? 'This case is closed — the submitted report is final. No further uploads or submissions.'
+            : canSubmitReport ? 'Complete all checks, then submit from this tab.' : 'Assign this case to an investigator before uploading or submitting a report.'}
         </div>
       )}
     </div>

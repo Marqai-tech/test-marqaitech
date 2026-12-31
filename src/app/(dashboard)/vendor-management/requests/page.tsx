@@ -18,7 +18,9 @@ interface RequestRow {
   id: string; candidateEmail: string; candidateName?: string | null; vendorCompanyId: string;
   vendorName?: string | null; status: string; dueDate?: string | null; instructions?: string | null;
   assignedVendorUserId?: string | null; createdAt: string; updatedAt?: string;
-  checks?: CheckRow[]; reports?: ReportRow[];
+  // The list API (draft privacy) returns progress counts, not live check/report rows:
+  //   checkStates = [{id, status}]   reportCount = number
+  checks?: CheckRow[]; checkStates?: { id: string; status: string }[]; reports?: ReportRow[]; reportCount?: number;
 }
 
 const REQ_STATUS_LABELS: Record<string, string> = {
@@ -104,9 +106,12 @@ export default function VendorManagementRequestsPage() {
         <div className="space-y-3">
           {filtered.map(r => {
             const isExpanded = expandedId === r.id;
-            const checks = r.checks || [];
+            // BUG-BGV-002: the list API returns checkStates (privacy-safe {id,status}) and
+            // reportCount — the old r.checks / r.reports fields never existed, so the card
+            // always showed "0/0 checks done" and "No reports submitted yet".
+            const checks = r.checks || r.checkStates || [];
             const done = checks.filter(c => c.status === 'completed').length;
-            const latestReport = (r.reports || [])[0];
+            const reportCount = r.reportCount ?? (r.reports || []).length;
             return (
               <div key={r.id} className="thb-card overflow-hidden">
                 <button onClick={() => setExpandedId(isExpanded ? null : r.id)} className="w-full text-left p-4 sm:p-5">
@@ -155,7 +160,7 @@ export default function VendorManagementRequestsPage() {
                             <tbody className="divide-y divide-slate-100">
                               {checks.map(c => (
                                 <tr key={c.id}>
-                                  <td className="px-4 py-2.5 font-medium text-thb-text-primary capitalize">{c.checkLabel || c.checkType.replace(/_/g, ' ')}</td>
+                                  <td className="px-4 py-2.5 font-medium text-thb-text-primary capitalize">{c.checkLabel || (c.checkType ? c.checkType.replace(/_/g, ' ') : 'Check')}</td>
                                   <td className="px-4 py-2.5"><span className={`text-xs px-2 py-0.5 rounded-full font-medium ${CHECK_STATUS_COLORS[c.status] || 'bg-slate-100 text-slate-600'}`}>{c.status.replace(/_/g, ' ')}</span></td>
                                   <td className="px-4 py-2.5">
                                     {c.result ? (
@@ -175,26 +180,12 @@ export default function VendorManagementRequestsPage() {
                     {/* Reports */}
                     <div>
                       <h4 className="text-sm font-semibold text-thb-text-primary mb-2 flex items-center gap-2"><FiFileText className="w-4 h-4 text-green-600" /> Vendor Reports</h4>
-                      {(r.reports || []).length === 0 ? (
+                      {reportCount === 0 ? (
                         <div className="bg-white rounded-xl border border-thb-border p-4 text-sm text-thb-text-secondary">No reports submitted yet.</div>
                       ) : (
-                        <div className="space-y-2">
-                          {(r.reports || []).map(rep => (
-                            <div key={rep.id} className="bg-white rounded-xl border border-thb-border p-4">
-                              <div className="flex flex-wrap items-center gap-2 mb-1">
-                                <span className="text-sm font-semibold text-thb-text-primary">Report v{rep.version}</span>
-                                {rep.overallResult && (
-                                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${rep.overallResult === 'Clear' ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}`}>{rep.overallResult}</span>
-                                )}
-                                <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${rep.hrDecision === 'approved' ? 'bg-emerald-100 text-emerald-700' : rep.hrDecision === 'rejected' ? 'bg-red-100 text-red-700' : 'bg-slate-100 text-slate-600'}`}>
-                                  {rep.hrDecision ? `HR ${rep.hrDecision}` : rep.status}
-                                </span>
-                                {rep.submittedAt && <span className="text-xs text-thb-text-muted ml-auto">{new Date(rep.submittedAt).toLocaleString()}</span>}
-                              </div>
-                              {rep.summary && <p className="text-sm text-thb-text-secondary">{rep.summary}</p>}
-                              {rep.hrDecisionReason && <p className="text-xs text-amber-700 mt-1"><b>HR note:</b> {rep.hrDecisionReason}</p>}
-                            </div>
-                          ))}
+                        <div className="bg-white rounded-xl border border-thb-border p-4 text-sm text-thb-text-secondary">
+                          <b className="text-thb-text-primary">{reportCount} report version{reportCount === 1 ? '' : 's'} submitted</b> by the vendor (findings are kept privacy-safe in this list).
+                          Open the case from <b>BGV Cases</b> (or the case detail API) to review the full report, evidence and PDF before deciding.
                         </div>
                       )}
                     </div>
