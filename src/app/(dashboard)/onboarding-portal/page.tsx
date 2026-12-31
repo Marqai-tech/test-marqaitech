@@ -1044,7 +1044,9 @@ type PortalDocSlot = {
  * Requirements). Mapped back to the validator's DocumentRequirement shape so
  * the client-side check uses the same effectiveDocumentSlots rules as the
  * server (built-in behaviour flags are restored by key). No list in the
- * response → null → the built-in DOCUMENT_SLOTS list applies.
+ * response → null → the built-in DOCUMENT_SLOTS list applies. An EMPTY list is
+ * honoured as "HR deactivated every document" (same as the server) — it must
+ * not fall back to the built-in list.
  */
 function configuredFromApiSlots(slots: unknown): DocumentRequirement[] | null {
   if (!Array.isArray(slots)) return null;
@@ -1065,7 +1067,7 @@ function configuredFromApiSlots(slots: unknown): DocumentRequirement[] | null {
       builtin: false,
     });
   }
-  return list.length ? list : null;
+  return list;
 }
 
 type PortalDocumentsResponse = { documents: DocumentRowLike[]; configured: DocumentRequirement[] | null };
@@ -1242,6 +1244,17 @@ function OnboardingWizard({
 
   // Live document rows of the joiner (Documents step) — BUG_459/461
   const docState = useEmployeeDocuments(emp.id);
+  // Document Requirements — a document HR added in Settings while this page was
+  // open shows as soon as the joiner (re)opens the Documents step: refresh the
+  // slot list + the missing check on every entry to the step. The first entry
+  // is covered by the hook's own mount load.
+  const documentsEntryRef = useRef(false);
+  useEffect(() => {
+    if (activeStep?.key !== 'documents') { documentsEntryRef.current = false; return; }
+    if (!documentsEntryRef.current) { documentsEntryRef.current = true; return; }
+    void docState.reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeStep?.key]);
   // BUG_459 — "experienced joiner" = Experience rows on record (server answer)
   // or a filled employer in the Experience data typed so far.
   const experienced = !!sections.isExperienced
@@ -2798,7 +2811,10 @@ function DocumentsFields({
   /** Lifecycle `active` → View only, no upload / replace / remove (BUG_479). */
   readOnly?: boolean;
 }) {
-  const slotList: DocumentSlot[] = Array.isArray(slots) && slots.length ? slots : DOCUMENT_SLOTS;
+  // Document Requirements — an EMPTY configured list means "HR deactivated every
+  // document" (see the empty-state branch below); only an absent list (the API
+  // has not answered yet) falls back to the built-in slots.
+  const slotList: DocumentSlot[] = Array.isArray(slots) ? slots : DOCUMENT_SLOTS;
   const [uploading, setUploading] = useState<string | null>(null);
   // HRMS_BUG_294 — chosen type of the identity-document slot (Aadhaar / PAN / Passport).
   const [identityType, setIdentityType] = useState<string>(IDENTITY_DOCUMENT_TYPES[0]?.value || 'aadhaar');

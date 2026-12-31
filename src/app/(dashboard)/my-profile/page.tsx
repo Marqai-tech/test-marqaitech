@@ -28,6 +28,10 @@
  *  • BUG_442 — skeleton loader while /api/my-profile resolves.
  *  • BUG_476 — Documents tab is the required-slot checklist (exact X/Y count,
  *    every upload with its version; no Driving Licence).
+ *  • Document Requirements — the Documents tab follows the HR-configured slot
+ *    list (Settings > Employee Settings > Document Requirements) with upload /
+ *    replace / remove per slot and an Add-document selector of the configured
+ *    types, so a document HR adds shows to the employee here as well.
  *  • BUG_477 — Assets tab lists the real AssetAssignment rows (empty state
  *    when none).
  */
@@ -38,8 +42,10 @@ import {
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
 import { EssAccessGate } from '@/app/(dashboard)/onboarding-portal/gate';
-// BUG_476 — the shared required-document slot spec (no Driving Licence).
-import { requiredDocumentSlots, experiencedFromSectionData, bankSalaryAccountNotCreated, type DocumentSlot, type DocumentRequirement } from '@/lib/onboarding-validation';
+// BUG_476 — section-data helpers decide which configured slots apply to this employee (experienced-only, salary-account gated).
+import { experiencedFromSectionData, bankSalaryAccountNotCreated, type DocumentRequirement } from '@/lib/onboarding-validation';
+// Document Requirements — the configured-slot upload list shared with the HR employee view.
+import { EmployeeDocumentsPanel, documentProgress, type EmployeeDocumentRow } from '@/components/employees/EmployeeDocumentsPanel';
 import './portal-me-styles.css';
 import './portal-styles.css';
 
@@ -61,14 +67,6 @@ interface PoliciesApiPayload {
     travelPolicy?: { id: string; title?: string } | null;
     salaryStructure?: { id: string; name?: string } | null;
   };
-}
-
-/** BUG_476 — a required slot is satisfied by a document of its type (or the legacy single 'aadhaar' for both sides). */
-function slotHasUpload(slot: DocumentSlot, documents: { type: string; status: string }[]): boolean {
-  const types = new Set(documents.filter((d) => d.status !== 'requested' && d.status !== 'archived').map((d) => String(d.type || '').toLowerCase()));
-  const t = slot.type.toLowerCase();
-  if (t === 'aadhaar_front' || t === 'aadhaar_back') return types.has(t) || types.has('aadhaar');
-  return types.has(t) || types.has(slot.key.toLowerCase());
 }
 
 function FV({ f, span }: any) {
@@ -321,7 +319,6 @@ export default function MyProfilePage() {
   const doj = fmtD(me.dateOfJoining);
   const status = me.status === 'active' ? 'Active' : me.status || 'Active';
   const documents = Array.isArray(data.documents) ? data.documents : [];
-  const documentsSummary = data.documentsSummary || null;
   // Document Requirements — HR-configured upload slots (Settings); null → built-in list.
   const documentRequirements: DocumentRequirement[] | null = Array.isArray(data.documentRequirements) ? data.documentRequirements : null;
   const dependents = Array.isArray(data.dependents) ? data.dependents : [];
@@ -405,7 +402,7 @@ export default function MyProfilePage() {
         {tab === 'Education' && <EducationTab experienceSec={experienceSec} setEdit={setEdit} />}
         {tab === 'Experience' && <ExperienceTab experienceSec={experienceSec} setEdit={setEdit} />}
         {tab === 'Overseas' && <OverseasTab me={me} overseasSec={overseasSec} setEdit={setEdit} />}
-        {tab === 'Documents' && <DocumentsTab documents={documents} summary={documentsSummary} experienced={experiencedFromSectionData(experienceSec)} salaryAccountNotCreated={bankSalaryAccountNotCreated(bankSec)} configured={documentRequirements} />}
+        {tab === 'Documents' && <DocumentsTab employeeId={String(me.id)} documents={documents} experienced={experiencedFromSectionData(experienceSec)} salaryAccountNotCreated={bankSalaryAccountNotCreated(bankSec)} configured={documentRequirements} onChanged={loadMe} />}
         {tab === 'Policies & Assignments' && <PoliciesTab policies={data.policies || {}} me={me} api={policiesApi} />}
         {tab === 'Assets' && <AssetsTab assets={assets} onChanged={loadMe} />}
       </div>
@@ -954,99 +951,50 @@ function OverseasTab({ me, overseasSec, setEdit }: any) {
   );
 }
 
-/** BUG_476 — the uploaded rows backing a required slot (same matching as slotHasUpload). */
-function slotDocs(slot: DocumentSlot, documents: any[]): any[] {
-  return documents.filter((d) => {
-    if (!d || d.status === 'requested' || d.status === 'archived') return false;
-    const t = String(d.type || '').toLowerCase();
-    const st = slot.type.toLowerCase();
-    if (st === 'aadhaar_front' || st === 'aadhaar_back') return t === st || t === 'aadhaar';
-    return t === st || t === slot.key.toLowerCase();
-  });
-}
-
-function DocumentsTab({ documents, summary, experienced, salaryAccountNotCreated, configured = null }: {
-  documents: any[]; summary: { required: number; uploaded: number; missing: string[] } | null;
-  experienced: boolean; salaryAccountNotCreated: boolean;
+/**
+ * Documents tab (BUG_378 / BUG_476 / BUG_438) — the employee's self-service
+ * upload list. Document Requirements: the list is the tenant's HR-configured
+ * slot list (Settings > Employee Settings > Document Requirements, delivered by
+ * /api/my-profile as `documentRequirements`) — the same list the onboarding
+ * wizard shows — rendered by the shared EmployeeDocumentsPanel: every active
+ * slot with its * / Optional tag (custom documents HR added included), upload /
+ * replace / remove / view per slot, and the "Add document" selector offering
+ * exactly the configured types. Uploaded rows satisfy their slot through the
+ * validator's rule, so the header count matches the wizard and the Overview.
+ */
+function DocumentsTab({ employeeId, documents, configured, experienced, salaryAccountNotCreated, onChanged }: {
+  employeeId: string;
+  documents: any[];
   /** Document Requirements — HR-configured slots (Settings); null → built-in list. */
   configured?: DocumentRequirement[] | null;
+  experienced: boolean; salaryAccountNotCreated: boolean;
+  /** Reloads /api/my-profile after an upload / removal. */
+  onChanged?: () => void | Promise<void>;
 }) {
-  // BUG_378 — real uploaded documents (no fake static cards).
-  // BUG_476 — the tab is the REQUIRED checklist (shared onboarding slot spec —
-  // no Driving Licence): "X of Y required uploaded" is exact and every upload
-  // shows its version. Anything HR has requested back is listed separately.
-  // Document Requirements — the list follows what HR configured (same as the portal).
-  const slots = requiredDocumentSlots({ experienced, salaryAccountNotCreated: salaryAccountNotCreated, configured });
-  const uploadedCount = slots.filter((s) => slotHasUpload(s, documents)).length;
-  const requestedByHr = documents.filter((d) => d.status === 'requested');
-  const toneOf = (s: string) => (s === 'verified' ? 'green' : s === 'needs_correction' ? 'red' : 'blue');
-  const statusLabel = (s: string) => (s === 'active' ? 'Submitted' : String(s || '').replace(/_/g, ' '));
+  // Document Requirements — "X of Y required" by the validator's rule (same as the panel rows).
+  const progress = documentProgress(documents as EmployeeDocumentRow[], configured, { experienced, salaryAccountNotCreated });
   return (
     <div className="ps">
       <div className="ps-h">
         <div>
           <h3><span className="ic"><Icon name="file" size={14} /></span>Required documents</h3>
-          <p>{slots.length
-            ? `${uploadedCount} of ${slots.length} required document${slots.length !== 1 ? 's' : ''} uploaded`
+          <p>{progress.required
+            ? `${progress.uploaded} of ${progress.required} required document${progress.required !== 1 ? 's' : ''} uploaded`
             : 'No required documents for your profile yet'}</p>
         </div>
-        <Badge tone={uploadedCount >= slots.length && slots.length > 0 ? 'green' : 'amber'}>
-          {summary ? `${summary.uploaded}/${summary.required}` : `${uploadedCount}/${slots.length}`}
+        <Badge tone={progress.required > 0 && progress.uploaded >= progress.required ? 'green' : 'amber'}>
+          {progress.uploaded}/{progress.required}
         </Badge>
       </div>
       <div className="ps-b" style={{ padding: 18 }}>
-        {slots.length === 0 ? (
-          <div className="info-b"><Icon name="info" size={15} /><div>No document is required for your profile yet. Anything HR requests appears here.</div></div>
-        ) : (
-          <div style={{ display: 'grid', gap: 8 }}>
-            {slots.map((slot) => {
-              const rows = slotDocs(slot, documents);
-              return (
-                <div key={slot.key} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                  <div style={{ minWidth: 0 }}>
-                    <b style={{ fontSize: 13 }}>{slot.label}</b>
-                    <div className="muted xs">{slot.note}</div>
-                    {rows.map((d) => (
-                      <div key={d.id} className="row g8" style={{ marginTop: 6, flexWrap: 'wrap', fontSize: 12, alignItems: 'center' }}>
-                        <span className="dthumb pdf" style={{ width: 26, height: 26, fontSize: 9 }}>DOC</span>
-                        <span>{d.name}</span>
-                        <Badge tone="blue">v{d.currentVersion ?? d.versions?.[0]?.versionNumber ?? 1}</Badge>
-                        <span className="muted xs">Uploaded {fmtD(d.uploadedAt)}</span>
-                        <Badge tone={toneOf(d.status)}>{statusLabel(d.status)}</Badge>
-                        {Array.isArray(d.versions) && d.versions.length > 1 && (
-                          <span className="muted xs">versions: {d.versions.map((v: any) => `v${v.versionNumber}${v.status === 'superseded' ? ' (superseded)' : ''}`).join(', ')}</span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                  {rows.length === 0
-                    ? <Badge tone="red">Not uploaded</Badge>
-                    : rows.some((d) => d.status === 'needs_correction')
-                      ? <Badge tone="red">HR asked for a re-upload</Badge>
-                      : rows.some((d) => d.status === 'verified')
-                        ? <Badge tone="green">Verified</Badge>
-                        : <Badge tone="blue">Submitted</Badge>}
-                </div>
-              );
-            })}
-          </div>
-        )}
-        {requestedByHr.length > 0 && (
-          <div style={{ marginTop: 16 }}>
-            <div className="dcat">Requested by HR</div>
-            <div style={{ display: 'grid', gap: 8 }}>
-              {requestedByHr.map((d) => (
-                <div key={d.id} style={{ border: '1px solid #f3e8c8', background: '#fdf7e7', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                  <div>
-                    <b style={{ fontSize: 13 }}>{d.name}</b>
-                    {d.description ? <div className="muted xs">{d.description}</div> : null}
-                  </div>
-                  <Badge tone="amber">Upload requested</Badge>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        <EmployeeDocumentsPanel
+          employeeId={employeeId}
+          documents={documents as EmployeeDocumentRow[]}
+          configured={configured}
+          experienced={experienced}
+          salaryAccountNotCreated={salaryAccountNotCreated}
+          onChanged={onChanged}
+        />
       </div>
     </div>
   );

@@ -95,6 +95,12 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       return NextResponse.json({ error: 'You can view this profile but cannot change its documents' }, { status: 403, headers: corsHeaders() });
     }
 
+    // Document Requirements — a document HR requests must keep the configured
+    // slot type (custom rows HR added included), otherwise the employee's upload
+    // against the request could never satisfy that slot.
+    const configuredTypes = activeDocumentTypeKeys(await loadDocumentRequirements(db, auth.tenantId));
+    const isConfiguredType = (category: string, type: string) => configuredTypes.has(`${category}/${type}`);
+
     // ─── Document Request mode (HR requests a document from employee) ───
     if (action === 'request') {
       if (!['super_admin', 'tenant_admin', 'ceo', 'admin', 'hr_admin'].includes(auth.role)) {
@@ -102,7 +108,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       }
      
       const category = VALID_CATEGORIES.includes(String(body.category)) ? String(body.category) : 'other';
-      const type = VALID_TYPES.includes(String(body.type)) ? String(body.type) : 'other';
+      const requestedType = String(body.type || '');
+      const type = VALID_TYPES.includes(requestedType) || isConfiguredType(category, requestedType) ? requestedType : 'other';
       const requiredFormat = body.requiredFormat || 'pdf';
       const maxFileSizeMb = Math.max(1, Math.min(50, Number(body.maxFileSizeMb) || 10));
       const description = sanitizeMultiLineText(body.description, 500);
@@ -135,8 +142,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     // slug of its label) is accepted for its category; anything else outside
     // the whitelist falls back to 'other'.
     const requestedType = String(body.type || '');
-    const configuredTypes = activeDocumentTypeKeys(await loadDocumentRequirements(db, auth.tenantId));
-    const configuredOk = configuredTypes.has(`${category}/${requestedType}`);
+    const configuredOk = isConfiguredType(category, requestedType);
     const type = VALID_TYPES.includes(requestedType) || configuredOk ? requestedType : 'other';
     const name = sanitizeMultiLineText(body.name, 200).replace(/[<>]/g, '') || `${category} - ${type}`;
     const description = sanitizeMultiLineText(body.description, 500);

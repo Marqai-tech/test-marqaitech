@@ -14,7 +14,7 @@ import { hydrateEmployeeFromSections } from '@/lib/employee-section-hydrate';
 // BUG_372/438 — the HR-configured update_profile approval tiers, resolved to the acting person
 import { loadWorkflowConfig, resolveTierApprovers, WORKFLOW_SEEDS, APPROVER_TYPE_LABELS, type WorkflowTier } from '@/lib/approverResolve';
 // BUG_476 — required-document slot summary (same numbers as the ESS dashboard / My Profile)
-import { requiredDocumentSlots, experiencedFromSectionData, bankSalaryAccountNotCreated, type DocumentSlot } from '@/lib/onboarding-validation';
+import { requiredDocumentSlots, missingDocumentSlots, experiencedFromSectionData, bankSalaryAccountNotCreated, type DocumentSlot } from '@/lib/onboarding-validation';
 import { loadDocumentRequirements } from '@/lib/document-requirements';
 import { writeAuditLog } from '@/lib/employee-lifecycle';
 import type { PrismaClient } from '@prisma/client';
@@ -816,18 +816,17 @@ export async function GET(
         salaryAccountNotCreated: bankSalaryAccountNotCreated(secDataOf('bank')),
         configured: documentRequirements,
       });
-      const countedDocs = docRows.filter((d) => String(d.status || '') !== 'requested');
-      const docTypeSet = new Set(countedDocs.map((d) => String(d.type || '').toLowerCase()));
-      const slotUploaded = (slot: DocumentSlot): boolean => {
-        const t = slot.type.toLowerCase();
-        if (t === 'aadhaar_front' || t === 'aadhaar_back') return docTypeSet.has(t) || docTypeSet.has('aadhaar');
-        return docTypeSet.has(t) || docTypeSet.has(slot.key.toLowerCase());
-      };
-      const uploadedRequired = requiredSlots.filter(slotUploaded).length;
+      // Same uploaded rule as the wizard / My Profile / the Documents tab
+      // (missingDocumentSlots: category + type or alias, a file must be attached).
+      const missingSlots = missingDocumentSlots(docRows, {
+        experienced: experiencedFromSectionData(secDataOf('experience')),
+        salaryAccountNotCreated: bankSalaryAccountNotCreated(secDataOf('bank')),
+        configured: documentRequirements,
+      });
       const documentsSummary = {
         required: requiredSlots.length,
-        uploaded: uploadedRequired,
-        missing: requiredSlots.filter((s) => !slotUploaded(s)).map((s) => s.label),
+        uploaded: requiredSlots.length - missingSlots.length,
+        missing: missingSlots.map((s) => s.label),
       };
 
       employee = {
