@@ -48,8 +48,15 @@ export async function POST(request: Request) {
     }).catch(() => null);
 
     // Hired staff (Divya Rani and others) must use Employee / HR, not this portal.
+    // BUG-BGV-006 (QA E2E 2026-12-31): this branch ALSO deleted the candidate's
+    // CandidatePortalUser row. A hired candidate's Employee row carries their
+    // personal email (personalEmail = candidateEmail), so the FIRST portal
+    // login after hire silently destroyed the account — the preboarding
+    // wizard link died (PreboardingCandidate.candidatePortalUserId dangling)
+    // and the candidate-portal onboarding tracker became unreachable. The 403
+    // below already enforces "use Employee / HR login" — no destructive
+    // side effect needed.
     if (hired || (staff && staff.role && staff.role !== 'candidate')) {
-      await db.candidatePortalUser.deleteMany({ where: { candidateEmail: email } }).catch(() => {});
       return NextResponse.json({
         error: 'This is an employee account. Select Employee / HR on the login page.',
         code: 'USE_EMPLOYEE_LOGIN',
