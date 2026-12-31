@@ -158,6 +158,31 @@ export interface AvailabilityDraft {
   nonResponseMeansAbsent: boolean;
 }
 
+/** BUG_043: valid availability sources — the whitelist shared by the
+ * wizard's dropdown, the workflow-config PUT sanitizer and the tests. */
+export const AW_AVAILABILITY_SOURCES = ["delegation_leave_calendar", "manual_mark_out", "none"] as const;
+
+/** BUG_043: display label for an availability source (Step 2 dropdown and
+ * the Finish summary) — never the raw enum value. */
+export function availabilitySourceLabel(v: string): string {
+  if (v === "manual_mark_out") return "Manual mark-out only";
+  if (v === "none") return "Always available";
+  if (v === "delegation_leave_calendar") return "Delegation rules + leave calendar";
+  return v;
+}
+
+/** BUG_044: valid HR fallback recipients — the whitelist shared by the
+ * Step-2 dropdown, the workflow-config PUT sanitizer and the tests. */
+export const AW_HR_FALLBACK_RECIPIENTS = ["hr_responsibility", "specific_hr", "none"] as const;
+
+/** BUG_044: display label for a fallback recipient — identical to the
+ * Step-2 dropdown wording, used by the Finish summary. */
+export function hrFallbackRecipientLabel(v: string): string {
+  if (v === "specific_hr") return "Specific HR user";
+  if (v === "none") return "No fallback";
+  return "HR responsibility for employee's company";
+}
+
 /* ─── SLA draft (screen 7) ─── */
 
 export type EscalationRecipient = "next_level" | "hr_fallback" | "original";
@@ -344,19 +369,129 @@ export interface LevelFieldErrors {
   actions?: string;
 }
 
+/* ─── duplicate approver across levels (BUG_041) ─── */
+
+/** Identity of a level's approver: role + specific person + scope. Two
+ * levels carrying the same identity resolve to the same human — the
+ * request would be reviewed twice by the same person with no added
+ * control, which QA must be warned about / blocked from. A configured
+ * specific person overrides the role resolution, so it defines the
+ * identity on its own (same person, any role label). */
+function approverIdentity(l: ApprovalLevelDraft): string {
+  const person = l.approverPerson.trim();
+  if (person) return `person:${person}`;
+  return ["role:" + l.approverRole.trim(), l.organizationId.trim(), l.departmentScope, l.gradeScope].join('|');
+}
+
+/** BUG_041: indices of levels whose approver is also used on another
+ * level — every occurrence is reported so each level card (and the
+ * matching edit popup) shows the message. Unconfigured levels (empty
+ * approver) do not participate; the "Approver is required" error owns
+ * those. */
+export function duplicateApproverLevels(levels: ApprovalLevelDraft[]): Set<number> {
+  const firstSeen = new Map<string, number>();
+  const dup = new Set<number>();
+  levels.forEach((l, i) => {
+    if (!l.approverRole.trim()) return;
+    const id = approverIdentity(l);
+    const first = firstSeen.get(id);
+    if (first === undefined) firstSeen.set(id, i);
+    else {
+      dup.add(first);
+      dup.add(i);
+    }
+  });
+  return dup;
+}
+
+/** BUG_041: message shown under the Approver picker when the level would
+ * duplicate another level's approver. */
+export const DUPLICATE_APPROVER_MESSAGE = "Duplicate approver — the same approver must not review two levels";
+
 /** BUG_034: field errors for one level, checked by the edit popup's
  * "Save level" button — a level must not enter the wizard draft with an
  * empty Approver ("Select Approver"). Empty object = level is saveable.
  * BUG_037: an all-unticked actions list is equally unsaveable — at least
  * one of Approve / Reject / Recommend must remain.
- * BUG_038: the title is required and capped at LEVEL_TITLE_MAX. */
-export function validateLevel(l: ApprovalLevelDraft): LevelFieldErrors {
+ * BUG_038: the title is required and capped at LEVEL_TITLE_MAX.
+ * BUG_041: `siblings` are the OTHER levels of the draft — the save also
+ * refuses an approver that another level already uses. */
+export function validateLevel(l: ApprovalLevelDraft, siblings: ApprovalLevelDraft[] = []): LevelFieldErrors {
   const errors: LevelFieldErrors = {};
   if (!l.approverRole.trim()) errors.approverRole = "Approver is required";
+  else if (duplicateApproverLevels([...siblings, l]).has(siblings.length)) errors.approverRole = DUPLICATE_APPROVER_MESSAGE;
   if (!l.actions.length) errors.actions = "Select at least one available action";
   if (!l.title.trim()) errors.title = "Level title is required";
   else if (l.title.trim().length > LEVEL_TITLE_MAX) errors.title = `Level title must be at most ${LEVEL_TITLE_MAX} characters`;
   return errors;
+}
+
+/* ─── Add Proxy form validation (screen 6 modal — BUG_047) ─── */
+
+export interface ProxyFormValues {
+  approverPerson: string;
+  proxyPerson: string;
+  startDate: string;
+  endDate: string;
+}
+
+export interface ProxyFormErrors {
+  approver?: string;
+  proxy?: string;
+  startDate?: string;
+  endDate?: string;
+}
+
+/** BUG_047: per-field validation for the Add Proxy modal (screen 6). A
+ * complete valid form ALWAYS enables the Add proxy button (the QA's
+ * scenario: valid approver, proxy and dates must never leave it grey);
+ * every failing rule explains itself instead of silently greying the
+ * button.
+ * BUG_048: the same person in both fields is blocked with the exact QA
+ * message — 'Proxy must be different from approver'.
+ * BUG_049: an inverted window is blocked with the exact QA message —
+ * 'End date must be after Start date' (equal start/end stays valid: a
+ * same-day hand-over is legitimate and is the modal's default).
+ * BUG_050: past start dates are blocked — a NEW delegation cannot start
+ * before today. (Expired windows already in the step-2 table stay
+ * legitimate history; only the Add Proxy form rejects past dates.) */
+export function validateProxyForm(v: ProxyFormValues, todayISO: string = new Date().toISOString().slice(0, 10)): ProxyFormErrors {
+  const errors: ProxyFormErrors = {};
+  if (!v.approverPerson.trim()) errors.approver = "Approver is required";
+  if (!v.proxyPerson.trim()) errors.proxy = "Proxy is required";
+  if (v.approverPerson && v.proxyPerson && v.approverPerson === v.proxyPerson) {
+    errors.proxy = "Proxy must be different from approver";
+  }
+  if (!v.startDate || !v.endDate) {
+    if (!v.startDate) errors.startDate = "Start date is required";
+    if (!v.endDate) errors.endDate = "End date is required";
+  } else if (v.endDate < v.startDate) {
+    errors.endDate = "End date must be after Start date";
+  }
+  /* BUG_050: the window starts today or later — the picker's min and this
+   * guard both use the same `today`. */
+  if (v.startDate && v.startDate < todayISO) {
+    errors.startDate = "Start date cannot be in the past";
+  }
+  return errors;
+}
+
+/* ─── proxy row soundness (BUG_045 — step 2 validation) ─── */
+
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+/** BUG_045: structural soundness of one committed proxy row (the table on
+ * step 2, screen 5). Names must be present, the proxy must differ from
+ * the original approver, and the window must be ordered. A window in the
+ * past is legitimate history (an expired delegation), so only the Add
+ * Proxy form blocks past dates. Returns undefined when the row is sound. */
+export function validateProxyRow(px: ProxyDraft): string | undefined {
+  if (!px.approverName.trim()) return "Original approver is required";
+  if (!px.proxyName.trim()) return "Proxy is required";
+  if (px.proxyName === px.approverName) return "Proxy must be different from approver";
+  if (!ISO_DAY.test(px.startDate) || !ISO_DAY.test(px.endDate)) return "Start and end dates are required";
+  if (px.endDate < px.startDate) return "End date must be after Start date";
+  return undefined;
 }
 
 /* ─── validation ─── */
@@ -371,14 +506,35 @@ export function validateStep(stepKey: string, d: ApprovalWorkflowDraft): { ok: b
 
   if (stepKey === "hierarchy") {
     if (!d.levels.length) fail("levels", "At least one approval level is required");
+    /* BUG_041: the same approver must not review two levels — every level
+     * whose approver identity also appears on another level is flagged. */
+    const dupApproverIdx = duplicateApproverLevels(d.levels);
     d.levels.forEach((l, i) => {
       if (!l.title.trim()) fail(`levels.${i}.title`, "Level title is required");
       /* BUG_038: same cap as the popup's Save guard */
       else if (l.title.trim().length > LEVEL_TITLE_MAX) fail(`levels.${i}.title`, `Level title must be at most ${LEVEL_TITLE_MAX} characters`);
       if (!l.approverRole.trim()) fail(`levels.${i}.approverRole`, "Approver role / name is required");
+      else if (dupApproverIdx.has(i)) fail(`levels.${i}.approverRole`, DUPLICATE_APPROVER_MESSAGE);
       if (!l.actions.length) fail(`levels.${i}.actions`, "Select at least one available action");
     });
     if (!d.requestTypes.length) fail("requestTypes", "At least one request type is required");
+  }
+
+  if (stepKey === "availability") {
+    /* BUG_045: Next on Step 2 is enabled only when the step's data is
+     * valid — the source and the fallback recipient must be real
+     * selections and every committed proxy row must be structurally
+     * sound. Proxies themselves stay optional (an empty table is fine). */
+    if (!(AW_AVAILABILITY_SOURCES as readonly string[]).includes(d.availability.source)) {
+      fail("availability.source", "Availability source is required");
+    }
+    if (!(AW_HR_FALLBACK_RECIPIENTS as readonly string[]).includes(d.availability.hrFallbackRecipient)) {
+      fail("availability.hrFallbackRecipient", "HR fallback recipient is required");
+    }
+    d.proxies.forEach((px, i) => {
+      const rowError = validateProxyRow(px);
+      if (rowError) fail(`proxies.${i}`, rowError);
+    });
   }
 
   if (stepKey === "sla") {

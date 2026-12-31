@@ -30,11 +30,15 @@ import {
   LEVEL_TITLE_MAX,
   proxyStatusFor,
   escalationRecipientLabel,
+  availabilitySourceLabel,
+  hrFallbackRecipientLabel,
   levelActionsLabel,
   buildSavePayload,
   draftFromSaved,
   simulateRouting,
+  validateProxyForm,
   type ApprovalLevelDraft,
+  type ProxyDraft,
 } from "./model.ts";
 
 /* ─────────────────────── Step registry ─────────────────────── */
@@ -220,7 +224,10 @@ test("BUG_034: a level without an approver cannot be saved — 'Approver is requ
 test("BUG_037: a level with every action unticked cannot be saved — at least one action required", () => {
   const d = createDefaultApprovalDraft();
   d.levels[0]!.approverRole = "reporting_manager";
-  const noActions: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2", actions: [] };
+  /* BUG_041: the appended level uses a DIFFERENT approver — two levels
+   * with the same approver are now blocked, and this test's subject is
+   * the actions rule, not duplicate approvers. */
+  const noActions: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2", approverRole: "hr_admin", actions: [] };
   // the popup's Save guard rejects it
   assert.equal(validateLevel(noActions).actions, "Select at least one available action");
   // one ticked action is enough (any of the three)
@@ -235,7 +242,9 @@ test("BUG_037: a level with every action unticked cannot be saved — at least o
 test("BUG_038: level title is required and capped — blank and over-length titles are blocked", () => {
   const d = createDefaultApprovalDraft();
   d.levels[0]!.approverRole = "reporting_manager";
-  const base: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2" };
+  /* BUG_041: the appended level uses a DIFFERENT approver — this test's
+   * subject is the title rule, not duplicate approvers. */
+  const base: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2", approverRole: "hr_admin" };
 
   // popup guard: blank / whitespace-only blocked
   assert.equal(validateLevel({ ...base, title: "" }).title, "Level title is required");
@@ -251,6 +260,116 @@ test("BUG_038: level title is required and capped — blank and over-length titl
   assert.ok(validateStep("hierarchy", over).errors["levels.1.title"]);
   const ok = appendLevel(d, { ...base, title: "Reasonable title" });
   assert.equal(validateStep("hierarchy", ok).ok, true);
+});
+
+test("BUG_041: the same approver on two levels is blocked with a message", () => {
+  const d = createDefaultApprovalDraft();
+  d.levels[0]!.approverRole = "reporting_manager";
+  const second: ApprovalLevelDraft = { ...d.levels[0]!, title: "Level 2" };
+
+  // QA: "Add two levels, choose the same approver" — both level cards show
+  // the message and the step (and the popup's Save level) refuse it.
+  const dup = appendLevel(d, second);
+  const v = validateStep("hierarchy", dup);
+  assert.equal(v.ok, false);
+  assert.ok(v.errors["levels.0.approverRole"]!.includes("Duplicate approver"));
+  assert.ok(v.errors["levels.1.approverRole"]!.includes("Duplicate approver"));
+
+  // popup Save guard: the second level is checked against the first
+  assert.ok(validateLevel(second, d.levels).approverRole!.includes("Duplicate approver"));
+
+  // same role but DIFFERENT specific persons is legitimate (no error)
+  assert.equal(validateLevel({ ...second, approverPerson: "emp-b" }, [{ ...d.levels[0]!, approverPerson: "emp-a" }]).approverRole, undefined);
+
+  // different roles on the two levels stay valid
+  assert.equal(validateLevel({ ...second, approverRole: "hr_admin" }, d.levels).approverRole, undefined);
+  assert.equal(validateStep("hierarchy", appendLevel(d, { ...second, approverRole: "hr_admin" })).ok, true);
+
+  // same specific person on both levels is a duplicate too (even with
+  // different roles — the same human would review twice)
+  const withPerson: ApprovalLevelDraft = { ...d.levels[0]!, approverPerson: "emp-a" };
+  const personDup = appendLevel(
+    { ...d, levels: [withPerson] },
+    { ...second, approverRole: "hr_admin", approverPerson: "emp-a" },
+  );
+  assert.ok(validateStep("hierarchy", personDup).errors["levels.1.approverRole"]!.includes("Duplicate approver"));
+});
+
+test("BUG_042: a level added or edited via the popup survives the immediate PUT and the leave-and-return reload", () => {
+  const d = createDefaultApprovalDraft();
+  d.levels[0]!.approverRole = "reporting_manager";
+
+  /* add path: the popup's Save level appends the level, the page PUTs the
+   * chain right away, and the reload (draftFromSaved) keeps it. */
+  const added = appendLevel(d, { ...d.levels[0]!, title: "Level 2", approverRole: "hr_admin" });
+  const reloaded = draftFromSaved(buildSavePayload(added) as unknown as Record<string, unknown>);
+  assert.equal(reloaded.levels.length, 2);
+  assert.equal(reloaded.levels[1]!.title, "Level 2");
+  assert.equal(reloaded.levels[1]!.approverRole, "hr_admin");
+
+  /* edit path: the changed approver/title survive the same round-trip. */
+  const edited = { ...added, levels: added.levels.map((l, i) => (i === 0 ? { ...l, approverRole: "vp_director", title: "VP Review" } : l)) };
+  const reloaded2 = draftFromSaved(buildSavePayload(edited) as unknown as Record<string, unknown>);
+  assert.equal(reloaded2.levels[0]!.approverRole, "vp_director");
+  assert.equal(reloaded2.levels[0]!.title, "VP Review");
+  assert.equal(reloaded2.levels[1]!.approverRole, "hr_admin");
+});
+
+test("BUG_043: the chosen availability source survives the save → reload round-trip and the summary labels it", () => {
+  /* QA picked "Manual mark-out only" on Step 2, saved, and the summary
+   * showed "Delegation rules + leave calendar" after the reload. */
+  const d = createDefaultApprovalDraft();
+  d.availability.source = "manual_mark_out";
+
+  /* the save payload carries the availability (the page now sends it
+   * inside the PUT rules; the route whitelists and persists it) */
+  const payload = buildSavePayload(d);
+  assert.equal(payload.availability.source, "manual_mark_out");
+
+  /* the server stores it inside the rules JSON; the reload maps the
+   * saved availability back through draftFromSaved */
+  const savedRow = { ...payload, availability: { source: "manual_mark_out" } };
+  const back = draftFromSaved(savedRow as unknown as Record<string, unknown>);
+  assert.equal(back.availability.source, "manual_mark_out");
+  assert.notEqual(back.availability.source, "delegation_leave_calendar");
+
+  /* the Finish summary shows the mapped label for every source */
+  assert.equal(availabilitySourceLabel("manual_mark_out"), "Manual mark-out only");
+  assert.equal(availabilitySourceLabel("delegation_leave_calendar"), "Delegation rules + leave calendar");
+  assert.equal(availabilitySourceLabel("none"), "Always available");
+
+  /* a saved row without availability keeps the default (fresh configs) */
+  const fresh = draftFromSaved({ ...payload, availability: {} } as unknown as Record<string, unknown>);
+  assert.equal(fresh.availability.source, "delegation_leave_calendar");
+});
+
+test("BUG_044: the changed HR fallback recipient (and the non-response toggle) survive the save → reload round-trip", () => {
+  /* QA: "Change HR Fallback Recipient → move away and return → the changed
+   * value does not stay." The route now persists the recipient alongside
+   * the source inside the rules JSON. */
+  const d = createDefaultApprovalDraft();
+  d.availability.source = "manual_mark_out";
+  d.availability.hrFallbackRecipient = "specific_hr";
+  d.availability.nonResponseMeansAbsent = true;
+
+  const payload = buildSavePayload(d);
+  assert.equal(payload.availability.hrFallbackRecipient, "specific_hr");
+
+  /* server-persisted availability (route whitelist keeps all fields) →
+   * the leave-and-return reload keeps the changed recipient */
+  const back = draftFromSaved({ ...payload, availability: { source: "manual_mark_out", hrFallbackRecipient: "specific_hr", nonResponseMeansAbsent: true } } as unknown as Record<string, unknown>);
+  assert.equal(back.availability.hrFallbackRecipient, "specific_hr");
+  assert.notEqual(back.availability.hrFallbackRecipient, "hr_responsibility");
+  assert.equal(back.availability.nonResponseMeansAbsent, true);
+
+  /* the Finish summary labels every recipient like the Step-2 dropdown */
+  assert.equal(hrFallbackRecipientLabel("specific_hr"), "Specific HR user");
+  assert.equal(hrFallbackRecipientLabel("hr_responsibility"), "HR responsibility for employee's company");
+  assert.equal(hrFallbackRecipientLabel("none"), "No fallback");
+
+  /* a saved row without a recipient still falls back to the default */
+  const fresh = draftFromSaved({ ...payload, availability: { source: "delegation_leave_calendar" } } as unknown as Record<string, unknown>);
+  assert.equal(fresh.availability.hrFallbackRecipient, "hr_responsibility");
 });
 
 test("step validation: at least one request type required", () => {
@@ -273,11 +392,158 @@ test("step validation: sla hours bounds 1..168", () => {
   assert.equal(validateStep("sla", d).ok, true);
 });
 
-test("availability / preview / finish steps are always valid", () => {
+test("availability / preview / finish steps validate the default draft as ok", () => {
   const d = createDefaultApprovalDraft();
   for (const key of ["availability", "preview", "finish"] as const) {
     assert.equal(validateStep(key, d).ok, true, key);
   }
+});
+
+test("BUG_045: Next on Step 2 is enabled only when the availability data is valid", () => {
+  const iso = (offsetDays: number): string => {
+    const dt = new Date();
+    dt.setUTCDate(dt.getUTCDate() + offsetDays);
+    return dt.toISOString().slice(0, 10);
+  };
+  const proxy = (over: Partial<ProxyDraft>): ProxyDraft => ({
+    id: "px1",
+    approverName: "Rohit Sharma",
+    proxyName: "Priya Nair",
+    startDate: iso(1),
+    endDate: iso(5),
+    scope: "all",
+    status: "active",
+    ...over,
+  });
+
+  /* sound data: the step stays ok — proxies are optional, an empty
+   * table is fine */
+  const base = createDefaultApprovalDraft();
+  assert.equal(validateStep("availability", base).ok, true);
+  const withRow = createDefaultApprovalDraft();
+  withRow.proxies = [proxy({})];
+  assert.equal(validateStep("availability", withRow).ok, true);
+
+  /* missing / wrong availability selections block the step */
+  const badSource = createDefaultApprovalDraft();
+  (badSource.availability as unknown as { source: string }).source = "garbage";
+  const r1 = validateStep("availability", badSource);
+  assert.equal(r1.ok, false);
+  assert.ok(r1.errors["availability.source"]);
+
+  const badRecipient = createDefaultApprovalDraft();
+  (badRecipient.availability as unknown as { hrFallbackRecipient: string }).hrFallbackRecipient = "garbage";
+  const r2 = validateStep("availability", badRecipient);
+  assert.equal(r2.ok, false);
+  assert.ok(r2.errors["availability.hrFallbackRecipient"]);
+
+  /* bad proxy rows block the step with a per-row message */
+  const noNames = createDefaultApprovalDraft();
+  noNames.proxies = [proxy({ approverName: "", proxyName: "" })];
+  assert.ok(validateStep("availability", noNames).errors["proxies.0"]);
+
+  const samePerson = createDefaultApprovalDraft();
+  samePerson.proxies = [proxy({ proxyName: "Rohit Sharma" })];
+  assert.equal(validateStep("availability", samePerson).errors["proxies.0"], "Proxy must be different from approver");
+
+  const inverted = createDefaultApprovalDraft();
+  inverted.proxies = [proxy({ startDate: iso(5), endDate: iso(1) })];
+  assert.equal(validateStep("availability", inverted).errors["proxies.0"], "End date must be after Start date");
+
+  /* an expired (past) window is legitimate history — never blocks */
+  const expired = createDefaultApprovalDraft();
+  expired.proxies = [proxy({ startDate: iso(-30), endDate: iso(-10) })];
+  assert.equal(validateStep("availability", expired).ok, true);
+});
+
+test("BUG_047: a complete valid Add Proxy form always enables the button; every failing rule explains itself", () => {
+  const iso = (offsetDays: number): string => {
+    const dt = new Date();
+    dt.setUTCDate(dt.getUTCDate() + offsetDays);
+    return dt.toISOString().slice(0, 10);
+  };
+
+  /* the QA's scenario (Rohit Sharma → Priya Nair, future window) — the
+   * form is valid, so Add proxy can never stay grey */
+  const qa = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) });
+  assert.deepEqual(Object.keys(qa), []);
+
+  /* same-day window is valid too (today defaults) */
+  const sameDay = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(0), endDate: iso(0) });
+  assert.deepEqual(Object.keys(sameDay), []);
+
+  /* every failing rule returns a per-field message */
+  assert.equal(validateProxyForm({ approverPerson: "", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) }).approver, "Approver is required");
+  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "", startDate: iso(1), endDate: iso(5) }).proxy, "Proxy is required");
+  /* BUG_048 tightened the wording to the exact QA message */
+  assert.equal(validateProxyForm({ approverPerson: "emp-bharath", proxyPerson: "emp-bharath", startDate: iso(1), endDate: iso(5) }).proxy, "Proxy must be different from approver");
+  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "", endDate: "" }).startDate, "Start date is required");
+  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "", endDate: "" }).endDate, "End date is required");
+  /* BUG_049 tightened the wording to the exact QA message */
+  assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(5), endDate: iso(1) }).endDate, "End date must be after Start date");
+});
+
+test("BUG_048: the same person as approver and proxy is blocked with the QA's exact message", () => {
+  const iso = (offsetDays: number): string => {
+    const dt = new Date();
+    dt.setUTCDate(dt.getUTCDate() + offsetDays);
+    return dt.toISOString().slice(0, 10);
+  };
+
+  /* QA: 'Select Bharath V M in both fields' → show 'Proxy must be
+   * different from approver' under the Proxy picker (the form blocks
+   * the submit; the message is visible while the fields hold the
+   * duplicate selection). */
+  const same = validateProxyForm({ approverPerson: "emp-bharath", proxyPerson: "emp-bharath", startDate: iso(1), endDate: iso(5) });
+  assert.equal(same.proxy, "Proxy must be different from approver");
+  assert.deepEqual(Object.keys(same), ["proxy"]);
+
+  /* different people keep passing */
+  const diff = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) });
+  assert.deepEqual(Object.keys(diff), []);
+});
+
+test("BUG_049: an inverted window (end before start) is blocked with the QA's exact message", () => {
+  /* fixed 'today' so the literal dates stay deterministically in the
+   * future — the inversion is the ONLY failing rule here (BUG_050's
+   * past-date rule has its own test). */
+  const TODAY = "2026-12-01";
+
+  /* QA: Start 08-12-2026, End 02-12-2026 → blocked with the message */
+  const inverted = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-02" }, TODAY);
+  assert.equal(inverted.endDate, "End date must be after Start date");
+  assert.deepEqual(Object.keys(inverted), ["endDate"]);
+
+  /* equal window (same day) stays valid — same-day hand-over is the
+   * modal's default */
+  const sameDay = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-08" }, TODAY);
+  assert.deepEqual(Object.keys(sameDay), []);
+
+  /* a proper window stays valid */
+  const ok = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-10" }, TODAY);
+  assert.deepEqual(Object.keys(ok), []);
+});
+
+test("BUG_050: past start dates are rejected — a new delegation starts today or later", () => {
+  const TODAY = "2027-01-01";
+
+  /* QA: 'Open date picker → pick a past date' (their 08→10 Dec pick while
+   * testing in late December). The form blocks the past start with a
+   * clear message and the picker's min cannot offer it in the first
+   * place. */
+  const pastStart = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-31", endDate: "2027-01-05" }, TODAY);
+  assert.equal(pastStart.startDate, "Start date cannot be in the past");
+
+  const allPast = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2026-12-08", endDate: "2026-12-10" }, TODAY);
+  assert.equal(allPast.startDate, "Start date cannot be in the past");
+
+  /* a window starting exactly today stays valid (the modal default) */
+  const todayStart = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: TODAY, endDate: "2027-01-05" }, TODAY);
+  assert.deepEqual(Object.keys(todayStart), []);
+
+  /* a future window stays valid */
+  const future = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "2027-01-02", endDate: "2027-01-05" }, TODAY);
+  assert.deepEqual(Object.keys(future), []);
 });
 
 test("validateAll aggregates every step error", () => {

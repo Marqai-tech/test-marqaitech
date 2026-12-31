@@ -27,9 +27,12 @@ import {
   renumberLevelTitles,
   levelActionsLabel,
   escalationRecipientLabel,
+  availabilitySourceLabel,
+  hrFallbackRecipientLabel,
   nextLevelNumber,
   simulateRouting,
   validateLevel,
+  validateProxyForm,
   type AwScenario,
   type AwStep,
   type ApprovalLevelDraft,
@@ -62,6 +65,9 @@ export interface AwStepProps {
   /* BUG_040: the page persists a level deletion immediately (workflow-config
    * PUT) so the level does not reappear after leaving. */
   onDeleteLevel?: (nextDraft: ApprovalWorkflowDraft) => void;
+  /* BUG_042: the page persists a level add/edit immediately too (same PUT)
+   * so the edit survives leaving the page and returning. */
+  onSaveLevel?: (nextDraft: ApprovalWorkflowDraft) => void;
 }
 
 const ALL_ORG = { value: '', label: 'Select Organization' };
@@ -230,12 +236,18 @@ export function StepHierarchy(p: AwStepProps) {
         <EditLevelModal
           level={pendingAdd}
           index={draft.levels.length}
+          /* BUG_041: the new level must not reuse another level's approver. */
+          siblings={draft.levels}
           scope={scope}
           errors={errors}
           onChange={(patch) => {
             /* BUG_031: Save level appends the pending copy to the draft;
              * Cancel never reaches this — the copy is simply dropped. */
-            set('levels', appendLevel(draft, { ...pendingAdd, ...patch }).levels);
+            const next = appendLevel(draft, { ...pendingAdd, ...patch });
+            set('levels', next.levels);
+            /* BUG_042: the added level persists immediately so leaving
+             * the page and returning does not lose it. */
+            p.onSaveLevel?.(next);
           }}
           onClose={() => setPendingAdd(null)}
         />
@@ -243,9 +255,17 @@ export function StepHierarchy(p: AwStepProps) {
         <EditLevelModal
           level={draft.levels[editing]}
           index={editing}
+          /* BUG_041: the edited level is checked against the other
+           * levels, not against itself. */
+          siblings={draft.levels.filter((_, idx) => idx !== editing)}
           scope={scope}
           errors={errors}
-          onChange={(patch) => set(`levels.${editing}`, { ...draft.levels[editing]!, ...patch })}
+          onChange={(patch) => {
+            const merged = { ...draft.levels[editing]!, ...patch };
+            set(`levels.${editing}`, merged);
+            /* BUG_042: the edited level persists immediately. */
+            p.onSaveLevel?.({ ...draft, levels: draft.levels.map((l, idx) => (idx === editing ? merged : l)) });
+          }}
           onClose={() => setEditing(null)}
         />
       ) : null}
@@ -257,6 +277,7 @@ export function StepHierarchy(p: AwStepProps) {
 function EditLevelModal({
   level,
   index,
+  siblings,
   scope,
   errors,
   onChange,
@@ -264,6 +285,9 @@ function EditLevelModal({
 }: {
   level: ApprovalLevelDraft;
   index: number;
+  /* BUG_041: the other levels — the save guard refuses an approver that
+   * another level already uses. */
+  siblings: ApprovalLevelDraft[];
   scope: AwScopeOptions;
   errors: Record<string, string>;
   onChange: (patch: Partial<ApprovalLevelDraft>) => void;
@@ -278,9 +302,10 @@ function EditLevelModal({
   const commit = (patch: Partial<ApprovalLevelDraft>) => setEdited((e) => ({ ...e, ...patch }));
   /* BUG_034: per-level validation runs on the Save attempt and stays live
    * afterwards, so the user sees exactly what blocks the save (and sees
-   * it clear as the field is fixed). */
+   * it clear as the field is fixed). BUG_041: the other levels join the
+   * check so a duplicate approver cannot be saved either. */
   const [saveAttempted, setSaveAttempted] = useState(false);
-  const levelErrors = saveAttempted ? validateLevel(edited) : {};
+  const levelErrors = saveAttempted ? validateLevel(edited, siblings) : {};
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={onClose}>
       <div
@@ -403,7 +428,9 @@ function EditLevelModal({
           <button
             type="button"
             onClick={() => {
-              const errs = validateLevel(edited);
+              /* BUG_041: siblings join the check — the same approver must
+               * not review two levels. */
+              const errs = validateLevel(edited, siblings);
               if (Object.keys(errs).length > 0) {
                 setSaveAttempted(true);
                 return;
@@ -424,7 +451,7 @@ function EditLevelModal({
 /* ═══════════════ Step 2 — Availability & Fail-Back + Proxy Management ═══════════════ */
 
 export function StepAvailability(p: AwStepProps) {
-  const { draft, set, scope, onAddProxy, onDeleteProxy, proxySaving } = p;
+  const { draft, set, scope, errors, onAddProxy, onDeleteProxy, proxySaving } = p;
   const [showAdd, setShowAdd] = useState(false);
 
   return (
@@ -441,7 +468,7 @@ export function StepAvailability(p: AwStepProps) {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
-          <Field label="Availability Source" helper="Unavailability comes only from leave / delegation / manual mark-out.">
+          <Field label="Availability Source" helper="Unavailability comes only from leave / delegation / manual mark-out." error={errors['availability.source']}>
             <SelectInput
               value={draft.availability.source}
               onChange={(v) => set('availability.source', v)}
@@ -450,9 +477,10 @@ export function StepAvailability(p: AwStepProps) {
                 { value: 'manual_mark_out', label: 'Manual mark-out only' },
                 { value: 'none', label: 'Always available' },
               ]}
+              error={!!errors['availability.source']}
             />
           </Field>
-          <Field label="HR Fallback Recipient">
+          <Field label="HR Fallback Recipient" error={errors['availability.hrFallbackRecipient']}>
             <SelectInput
               value={draft.availability.hrFallbackRecipient}
               onChange={(v) => set('availability.hrFallbackRecipient', v)}
@@ -461,6 +489,7 @@ export function StepAvailability(p: AwStepProps) {
                 { value: 'specific_hr', label: 'Specific HR user' },
                 { value: 'none', label: 'No fallback' },
               ]}
+              error={!!errors['availability.hrFallbackRecipient']}
             />
           </Field>
         </div>
@@ -521,8 +550,8 @@ export function StepAvailability(p: AwStepProps) {
                   </td>
                 </tr>
               ) : (
-                draft.proxies.map((px) => (
-                  <ProxyRow key={px.id} px={px} onDelete={() => onDeleteProxy?.(px.id)} />
+                draft.proxies.map((px, i) => (
+                  <ProxyRow key={px.id} px={px} error={errors[`proxies.${i}`]} onDelete={() => onDeleteProxy?.(px.id)} />
                 ))
               )}
             </tbody>
@@ -558,7 +587,7 @@ function InfoTile({ icon, title, text }: { icon: React.ReactNode; title: string;
   );
 }
 
-function ProxyRow({ px, onDelete }: { px: ProxyDraft; onDelete: () => void }) {
+function ProxyRow({ px, error, onDelete }: { px: ProxyDraft; error?: string; onDelete: () => void }) {
   const color =
     px.status === 'active'
       ? 'bg-emerald-100 text-emerald-700'
@@ -570,6 +599,9 @@ function ProxyRow({ px, onDelete }: { px: ProxyDraft; onDelete: () => void }) {
       <td className="px-4 py-3">
         <p className="font-medium text-slate-800">{px.approverName}</p>
         <p className="text-[11px] text-slate-400">on behalf of</p>
+        {/* BUG_045: a structurally broken row explains itself instead of
+         * silently letting Next through. */}
+        {error ? <p className="text-xs text-red-600 mt-1">{error}</p> : null}
       </td>
       <td className="px-4 py-3">
         <p className="font-medium text-slate-800">{px.proxyName}</p>
@@ -620,7 +652,15 @@ function AddProxyModal({
   const [endDate, setEndDate] = useState(today);
   const [scopeSel, setScopeSel] = useState('all');
 
-  const valid = approver && proxy && approver !== proxy && startDate && endDate && endDate >= startDate;
+  /* BUG_047: the form explains itself — every failing rule shows its
+   * message under its field, and a complete valid form always enables
+   * the Add proxy button (it can never stay grey for good data).
+   * BUG_050: the same `today` drives the picker's min and the validation. */
+  const formErrors = validateProxyForm({ approverPerson: approver, proxyPerson: proxy, startDate, endDate }, today);
+  const canAdd = Object.keys(formErrors).length === 0;
+  /* the pickers can only offer real entries when the directory loaded —
+   * otherwise tell the user instead of greying the button silently. */
+  const hasPersons = scope.persons.some((p) => p.value !== '');
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={onClose}>
@@ -628,18 +668,30 @@ function AddProxyModal({
         <h3 className="text-lg font-semibold text-slate-900">Add proxy</h3>
         <p className="text-sm text-slate-500 mt-0.5">Select the approver and proxy details for attendance regularisation.</p>
 
+        {!hasPersons ? (
+          <p className="mt-4 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+            No employee entries loaded — the person pickers are empty. Add employees first, then configure their proxies.
+          </p>
+        ) : null}
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-6">
-          <Field label="Approver *" required>
-            <SelectInput value={approver} onChange={setApprover} options={[{ value: '', label: 'Select person/role' }, ...scope.persons]} />
+          <Field label="Approver *" required error={formErrors.approver}>
+            {/* BUG_046: scope.persons already leads with the placeholder —
+             * dedupe so 'Select person/role' appears exactly once. */}
+            <SelectInput value={approver} onChange={setApprover} error={!!formErrors.approver} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
           </Field>
-          <Field label="Proxy *" required>
-            <SelectInput value={proxy} onChange={setProxy} options={[{ value: '', label: 'Select person/role' }, ...scope.persons]} />
+          <Field label="Proxy *" required error={formErrors.proxy}>
+            {/* BUG_046: same dedupe on the Proxy picker. */}
+            <SelectInput value={proxy} onChange={setProxy} error={!!formErrors.proxy} options={dedupeScopeOptions([{ value: '', label: 'Select person/role' }, ...scope.persons])} />
           </Field>
-          <Field label="Start date *" required>
-            <TextInput type="date" value={startDate} onChange={setStartDate} />
+          <Field label="Start date *" required error={formErrors.startDate}>
+            {/* BUG_050: the picker cannot offer past dates at all. */}
+            <TextInput type="date" value={startDate} onChange={setStartDate} min={today} error={!!formErrors.startDate} />
           </Field>
-          <Field label="End date *" required>
-            <TextInput type="date" value={endDate} onChange={setEndDate} />
+          <Field label="End date *" required error={formErrors.endDate}>
+            {/* BUG_049: the End date picker cannot offer dates before the
+             * chosen start — the inversion is prevented at entry time. */}
+            <TextInput type="date" value={endDate} onChange={setEndDate} min={startDate} error={!!formErrors.endDate} />
           </Field>
         </div>
 
@@ -665,7 +717,8 @@ function AddProxyModal({
           </button>
           <button
             type="button"
-            disabled={!valid || saving}
+            disabled={!canAdd || saving}
+            title={canAdd ? 'Add the proxy delegation' : 'Fill all mandatory fields to add the proxy'}
             onClick={() => onSubmit({ approverPerson: approver, proxyPerson: proxy, startDate, endDate, scope: scopeSel })}
             className="h-10 px-5 rounded-lg bg-emerald-600 text-white text-sm font-semibold hover:bg-emerald-700 disabled:opacity-40"
           >
@@ -875,7 +928,10 @@ export function StepFinish(p: AwStepProps) {
         <SummaryRow label="Workflow name" value={draft.name} />
         <SummaryRow label="Levels" value={String(draft.levels.length)} />
         <SummaryRow label="Request types" value={draft.requestTypes.join(', ')} />
-        <SummaryRow label="Availability source" value={draft.availability.source === 'delegation_leave_calendar' ? 'Delegation rules + leave calendar' : draft.availability.source} />
+        <SummaryRow label="Availability source" value={availabilitySourceLabel(draft.availability.source)} />
+        {/* BUG_044: the kept HR fallback recipient is visible in the summary
+         * QA reads after changing it on Step 2. */}
+        <SummaryRow label="HR fallback recipient" value={hrFallbackRecipientLabel(draft.availability.hrFallbackRecipient)} />
         <SummaryRow label="SLA per level" value={`${draft.sla.slaHours} hours`} />
         <SummaryRow label="Escalation" value={`${escalationRecipientLabel(draft.sla.escalationRecipient)}${draft.sla.autoEscalate ? ' (auto)' : ''}`} />
         <SummaryRow label="Proxies" value={String(draft.proxies.length)} />
