@@ -164,8 +164,13 @@ export default function LoginPage() {
     // let the server handle the employee-ID-based lookup.
     const looksLikeEmail = email.includes('@');
     if (looksLikeEmail) {
+      // BUG_629 follow-up — login must NOT apply the reserved-TLD rule.
+      // validateEmail() exists to stop invitations to undeliverable addresses;
+      // a user whose account email uses an in-house domain (e.g. .local on QA
+      // tenants) still has to be able to log in. Only the format is checked
+      // here; existence/credentials are the server's job.
       const emailResult = validateEmail(email);
-      if (!emailResult.valid) {
+      if (!emailResult.valid && !/Test or invalid email domains/.test(emailResult.error || '')) {
         setError(emailResult.error!);
         toast.error(emailResult.error!);
         return;
@@ -241,7 +246,9 @@ export default function LoginPage() {
   // ─── Candidate login handlers ───
   const handleCandidateLoginPassword = async () => {
     const emailResult = validateEmail(candidateEmail);
-    if (!emailResult.valid) {
+    // Same BUG_629 follow-up as the employee login above: format-only check,
+    // reserved-TLD rejections do not block sign-in.
+    if (!emailResult.valid && !/Test or invalid email domains/.test(emailResult.error || '')) {
       setCandidateError(emailResult.error!);
       return;
     }
