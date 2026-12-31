@@ -8,6 +8,7 @@ import { hydrateEmployeeFromSections } from '@/lib/employee-section-hydrate';
 import { loadWorkflowConfig, resolveTierApprovers, WORKFLOW_SEEDS, APPROVER_TYPE_LABELS, type WorkflowTier } from '@/lib/approverResolve';
 import {
   requiredDocumentSlots,
+  missingDocumentSlots,
   experiencedFromSectionData,
   bankSalaryAccountNotCreated,
   type DocumentSlot,
@@ -390,19 +391,16 @@ export async function GET(request: Request) {
     const salaryNotCreated = bankSalaryAccountNotCreated(secData('bank') as Record<string, any> | null);
     // Document Requirements — the HR-configured slot list decides the required
     // documents (null → built-in list); exposed for the page's Documents tab.
+    // The uploaded count uses the SAME rule as the wizard / upload lists
+    // (missingDocumentSlots: category + type or alias, a file must be attached),
+    // so My Profile's header, the Overview strength and the Documents tab agree.
     const documentRequirements = await loadDocumentRequirements(db, auth.tenantId);
     const requiredSlots: DocumentSlot[] = requiredDocumentSlots({ experienced, salaryAccountNotCreated: salaryNotCreated, configured: documentRequirements });
-    const counted = documents.filter((d) => d.status !== 'requested');
-    const docTypes = new Set(counted.map((d) => d.type.toLowerCase()));
-    const slotUploaded = (slot: DocumentSlot): boolean => {
-      const t = slot.type.toLowerCase();
-      if (t === 'aadhaar_front' || t === 'aadhaar_back') return docTypes.has(t) || docTypes.has('aadhaar');
-      return docTypes.has(t) || docTypes.has(slot.key);
-    };
+    const missingSlots = missingDocumentSlots(documents, { experienced, salaryAccountNotCreated: salaryNotCreated, configured: documentRequirements });
     const documentsSummary = {
       required: requiredSlots.length,
-      uploaded: requiredSlots.filter(slotUploaded).length,
-      missing: requiredSlots.filter((s) => !slotUploaded(s)).map((s) => s.label),
+      uploaded: requiredSlots.length - missingSlots.length,
+      missing: missingSlots.map((s) => s.label),
     };
 
     // ── Assigned assets (BUG_477 — real AssetAssignment rows; empty array = honest empty state) ──

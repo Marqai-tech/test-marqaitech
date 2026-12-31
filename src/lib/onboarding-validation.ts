@@ -253,6 +253,32 @@ export function requiredDocumentSlots(opts: RequiredSlotsOptions = {}): Document
   return effectiveDocumentSlots(opts.configured).filter(s => documentSlotIsDemanded(s, opts));
 }
 
+/** Document Requirements — how a slot is tagged on the employee-facing upload lists. */
+export interface DocumentSlotTag {
+  /** true → the red `*` (HR made the document mandatory and it applies to this employee). */
+  mandatory: boolean;
+  /** Chip text: Required / Required — experienced hire / Optional / Experienced hires / Later — no salary account yet. */
+  text: string;
+}
+
+/**
+ * Document Requirements — the tag of a slot on the upload lists outside the
+ * wizard (My Profile → Documents, HR employee view → Documents): exactly the
+ * wizard's rule — demanded slots get the red * and a "Required" chip, every
+ * other active slot an "Optional" chip (experienced-only and salary-account
+ * gated slots say so). Custom documents HR added are tagged the same way.
+ */
+export function documentSlotTag(slot: DocumentSlot, opts: RequiredSlotsOptions = {}): DocumentSlotTag {
+  if (documentSlotIsDemanded(slot, opts)) {
+    return { mandatory: true, text: slot.experiencedOnly ? 'Required — experienced hire' : 'Required' };
+  }
+  if (slot.experiencedOnly) return { mandatory: false, text: 'Experienced hires' };
+  if (slot.needsSalaryAccount) {
+    return { mandatory: false, text: opts.salaryAccountNotCreated ? 'Later — no salary account yet' : 'Optional' };
+  }
+  return { mandatory: false, text: 'Optional' };
+}
+
 /**
  * BUG_476/475 — tolerant doc-type aliases per slot key. Pages that consume
  * document lists which do NOT carry the strict category+type pair written by
@@ -310,21 +336,35 @@ export function summarizeRequiredDocumentSlots(
   return { uploaded: required.length - missing.length, required: required.length, missing };
 }
 
+/**
+ * Document Requirements — whether ONE document row files under a slot: same
+ * category, the slot's type or one of its alias types (BUG_476/475), or — for the
+ * identity-document slot (HRMS_BUG_294) — any of the types its selector offers;
+ * archived and HR-requested placeholder rows never count. Shared by the
+ * validator (slotIsUploaded) and the employee-facing upload lists (My Profile →
+ * Documents, HR employee view → Documents) so every surface shows the same
+ * uploads under the same slot — including the custom documents HR added in
+ * Settings > Document Requirements (type = slug of the label).
+ */
+export function documentFillsSlot(d: DocumentRowLike | null | undefined, slot: DocumentSlot): boolean {
+  if (!d || d.status === 'archived' || d.status === 'requested') return false;
+  if (String(d.category ?? '') !== slot.category) return false;
+  const type = String(d.type || '');
+  const identityTypes = (slot.identityChoice || []).map((c) => c.value);
+  if (identityTypes.length) return identityTypes.includes(type.toLowerCase());
+  const aliases = DOC_TYPE_ALIASES[slot.key] || [slot.type];
+  return type === slot.type || aliases.includes(type);
+}
+
 function slotIsUploaded(docs: DocumentRowLike[], slot: DocumentSlot): boolean {
   // QA cycle A — a slot is satisfied by its exact type OR any alias type: the
   // offer-letter slot is typed 'contract' while the upload API / picker writes
   // 'offer_letter', so an exact-only match reported "Signed offer letter
   // is required" forever. Same category is still required.
-  const aliases = DOC_TYPE_ALIASES[slot.key] || [slot.type];
-  return docs.some(d =>
-    !!d
-    && d.category === slot.category
-    && (d.type === slot.type || aliases.includes(String(d.type || '')))
-    && d.status !== 'archived'
-    && d.status !== 'requested'
-    // Live rows carry the data-URL fileUrl; summary rows (BUG_461) carry hasFile.
-    && (!!d.fileUrl || d.hasFile === true)
-  );
+  // Document Requirements — the identity slot is satisfied by ANY of its chosen
+  // types (aadhaar / pan_card / passport), not only its default type.
+  // Live rows carry the data-URL fileUrl; summary rows (BUG_461) carry hasFile.
+  return docs.some(d => documentFillsSlot(d, slot) && (!!d.fileUrl || d.hasFile === true));
 }
 
 /** Required slots without an uploaded file — empty list means the Documents step is complete. */

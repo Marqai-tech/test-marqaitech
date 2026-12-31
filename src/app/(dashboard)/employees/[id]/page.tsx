@@ -8,14 +8,15 @@ import {
   useCompanyOptionsWithIds, useEmployeeOptions, useRoles, useEmployeeMasters,
 } from '@/components/emp-ui';
 import { useAuthStore } from '@/store/authStore';
-// BUG_475 — the shared onboarding document-slot spec + section-data helpers
-// drive the Documents tab summary (same numbers the ESS dashboard shows).
+// BUG_475 — the shared section-data helpers decide which configured document
+// slots apply to this employee (experienced-only, salary-account gated).
 import {
   bankSalaryAccountNotCreated,
   experiencedFromSectionData,
-  requiredDocumentSlots,
-  type DocumentSlot,
+  type DocumentRequirement,
 } from '@/lib/onboarding-validation';
+// Document Requirements — the configured-slot upload list shared with My Profile.
+import { EmployeeDocumentsPanel, documentProgress, type EmployeeDocumentRow } from '@/components/employees/EmployeeDocumentsPanel';
 import '../emp-styles.css';
 import '../emp-me-styles.css';
 
@@ -39,17 +40,6 @@ interface PoliciesApiPayload {
     travelPolicy?: { id: string; title?: string } | null;
     salaryStructure?: { id: string; name?: string } | null;
   };
-}
-
-/** BUG_476 — the uploaded rows backing a required slot (legacy single 'aadhaar' covers both sides). */
-function slotDocs(slot: DocumentSlot, documents: any[]): any[] {
-  return (documents || []).filter((d) => {
-    if (!d || d.status === 'requested' || d.status === 'archived') return false;
-    const t = String(d.type || '').toLowerCase();
-    const st = slot.type.toLowerCase();
-    if (st === 'aadhaar_front' || st === 'aadhaar_back') return t === st || t === 'aadhaar';
-    return t === st || t === slot.key.toLowerCase();
-  });
 }
 
 function fmtDate(d: any): string {
@@ -1332,116 +1322,20 @@ export default function EmployeeDetailPage() {
         </>
       )}
 
-      {/* ─── Documents tab (BUG_476 — the required checklist with versions, exact X/Y; BUG_438 — same list as My Profile) ─── */}
-      {tab === 'Documents' && (() => {
-        const docs = Array.isArray(emp.documents) ? emp.documents as any[] : [];
-        // Document Requirements — HR-configured slots (Settings); null → built-in list.
-        const required = requiredDocumentSlots({
-          experienced: experiencedFromSectionData(profileSectionData('experience')),
-          salaryAccountNotCreated: bankSalaryAccountNotCreated(profileSectionData('bank')),
-          configured: Array.isArray(emp.documentRequirements) ? emp.documentRequirements : null,
-        });
-        const uploadedCount = required.filter((s) => slotDocs(s, docs).length > 0).length;
-        const missingLabels = required.filter((s) => slotDocs(s, docs).length === 0).map((s) => s.label);
-        const requestedByHr = docs.filter((d) => d.status === 'requested');
-        const toneOf = (s: string) => (s === 'verified' ? 'green' : s === 'needs_correction' ? 'red' : 'blue');
-        const statusLabel = (s: string) => (s === 'active' ? 'Submitted' : prettyKey(s || 'active'));
-        return (
-          <Card title="Required Documents" sub={`${uploadedCount} of ${required.length} required document${required.length !== 1 ? 's' : ''} uploaded${missingLabels.length ? ` · missing: ${missingLabels.join(', ')}` : ''}`}>
-            <div style={{ display: 'grid', gap: 8 }}>
-              {required.map((slot) => {
-                const rows = slotDocs(slot, docs);
-                return (
-                  <div key={slot.key} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                    <div style={{ minWidth: 0 }}>
-                      <b style={{ fontSize: 13 }}>{slot.label}</b>
-                      <div className="muted xs">{slot.note}</div>
-                      {rows.map((d) => (
-                        <div key={d.id} className="row g8" style={{ marginTop: 6, flexWrap: 'wrap', fontSize: 12, alignItems: 'center' }}>
-                          <Icon name="file" size={14} />
-                          <span>{d.name}</span>
-                          <Badge tone="blue">v{d.versions?.[0]?.versionNumber ?? 1}</Badge>
-                          <span className="muted xs">{fmtDate(d.uploadedAt || d.createdAt)}</span>
-                          <Badge tone={toneOf(d.status)}>{statusLabel(d.status)}</Badge>
-                          {Array.isArray(d.versions) && d.versions.length > 1 && (
-                            <span className="muted xs">versions: {d.versions.map((v: any) => `v${v.versionNumber}${v.status === 'superseded' ? ' (superseded)' : v.status === 'needs_correction' ? ' (needs re-upload)' : ''}`).join(', ')}</span>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                    {rows.length === 0 ? <Badge tone="red">Not uploaded</Badge> : <Badge tone="green">Uploaded</Badge>}
-                  </div>
-                );
-              })}
-            </div>
-            {requestedByHr.length > 0 && (
-              <div style={{ marginTop: 14 }}>
-                <div className="dcat">Requested from employee (awaiting upload)</div>
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {requestedByHr.map((d) => (
-                    <div key={d.id} style={{ border: '1px solid #f3e8c8', background: '#fdf7e7', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                      <div>
-                        <b style={{ fontSize: 13 }}>{d.name}</b>
-                        {d.description ? <div className="muted xs">{d.description}</div> : null}
-                      </div>
-                      <Badge tone="amber">Requested</Badge>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-            {/* HRMS_BUG_294 — other uploads (identity document with its chosen type: Aadhaar / PAN / Passport, etc.)
-                with the HR verification status and Verify / Ask re-upload actions. */}
-            {(() => {
-              const other = docs.filter((d) => d.status !== 'requested' && d.status !== 'archived'
-                && !required.some((s) => slotDocs(s, docs).some((r) => r.id === d.id)));
-              const identityLabel = (t: string) => ({ aadhaar: 'Aadhaar', pan_card: 'PAN', passport: 'Passport' } as Record<string, string>)[String(t || '').toLowerCase()];
-              const docLabel = (d: any) => (identityLabel(d.type) ? `Identity document — ${identityLabel(d.type)}` : String(d.type || '').replace(/_/g, ' '));
-              const setVerification = async (docId: string, action: 'verify' | 'needs_correction') => {
-                const remarks = action === 'needs_correction' ? window.prompt('What should the employee re-upload?', '') : '';
-                if (action === 'needs_correction' && remarks === null) return;
-                try {
-                  const res = await fetch(apiUrl(`/api/employees/${emp.id}/documents?docId=${encodeURIComponent(docId)}`), {
-                    method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ action, remarks: remarks || undefined }),
-                  });
-                  const json = await res.json().catch(() => ({}));
-                  if (!res.ok) { toast(json.error || 'Could not update the document', 'red'); return; }
-                  toast(action === 'verify' ? 'Document marked as verified' : 'Document sent back for re-upload');
-                  fetchEmp();
-                } catch { toast('Network error', 'red'); }
-              };
-              return (
-                <div style={{ marginTop: 14 }}>
-                  <div className="dcat">Other uploaded documents</div>
-                  {other.length === 0 ? (
-                    <div className="muted xs">No additional documents uploaded.</div>
-                  ) : (
-                    <div style={{ display: 'grid', gap: 8 }}>
-                      {other.map((d) => (
-                        <div key={d.id} style={{ border: '1px solid var(--bd2)', borderRadius: 10, padding: '10px 12px', display: 'flex', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-                          <div style={{ minWidth: 0 }}>
-                            <b style={{ fontSize: 13 }}>{docLabel(d)}</b>
-                            <div className="muted xs">{d.name} · {fmtDate(d.uploadedAt || d.createdAt)}{d.description ? ` · ${d.description}` : ''}</div>
-                          </div>
-                          <div className="row g8" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
-                            <Badge tone={toneOf(d.status)}>{statusLabel(d.status)}</Badge>
-                            {canEdit && (
-                              <>
-                                <Btn small icon="check" onClick={() => setVerification(d.id, 'verify')}>Verify</Btn>
-                                <Btn small variant="ghost" icon="alert" onClick={() => setVerification(d.id, 'needs_correction')}>Ask re-upload</Btn>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-          </Card>
-        );
-      })()}
+      {/* ─── Documents tab (BUG_476 — required checklist with versions, exact X/Y; BUG_438 — same list as My Profile).
+           Document Requirements — the list is the HR-configured slot list (Settings > Employee Settings >
+           Document Requirements) through the shared EmployeeDocumentsPanel: every active slot with its
+           * / Optional tag, HR uploads on behalf of the employee through the configured type selector,
+           Verify / Ask re-upload / Request upload per document. ─── */}
+      {tab === 'Documents' && (
+        <HrDocumentsTab
+          emp={emp}
+          canEdit={canEdit}
+          onChanged={fetchEmp}
+          experienced={experiencedFromSectionData(profileSectionData('experience'))}
+          salaryAccountNotCreated={bankSalaryAccountNotCreated(profileSectionData('bank'))}
+        />
+      )}
 
       {/* ─── BUG_421 — Verification & Remarks (EmployeeSectionVerification rows) ─── */}
       {tab === 'Documents' && (
@@ -1496,5 +1390,45 @@ export default function EmployeeDetailPage() {
         </Card>
       )}
     </div>
+  );
+}
+
+/**
+ * Documents tab (BUG_476 — exact "X of Y required" with versions; BUG_438 — the
+ * same list as My Profile; HRMS_BUG_294 — HR verification).
+ * Document Requirements — the list is the tenant's HR-configured slot list
+ * (`documentRequirements` of GET /api/employees/[id]; null → built-in list):
+ * every active slot with its * / Optional tag — custom documents HR added
+ * included — through the shared EmployeeDocumentsPanel. HR uploads on behalf of
+ * the employee from the configured type selector, verifies uploads, asks for a
+ * re-upload or requests a missing document.
+ */
+function HrDocumentsTab({ emp, canEdit, onChanged, experienced, salaryAccountNotCreated }: {
+  emp: any;
+  canEdit: boolean;
+  onChanged?: () => void | Promise<void>;
+  experienced: boolean;
+  salaryAccountNotCreated: boolean;
+}) {
+  const documents = (Array.isArray(emp.documents) ? emp.documents : []) as EmployeeDocumentRow[];
+  // Document Requirements — HR-configured slots (Settings); null → built-in list.
+  const configured: DocumentRequirement[] | null = Array.isArray(emp.documentRequirements) ? emp.documentRequirements : null;
+  // Same rule as the panel rows / My Profile / the wizard (missingDocumentSlots).
+  const progress = documentProgress(documents, configured, { experienced, salaryAccountNotCreated });
+  return (
+    <Card
+      title="Documents"
+      sub={`${progress.uploaded} of ${progress.required} required document${progress.required !== 1 ? 's' : ''} uploaded${progress.missing.length ? ` · missing: ${progress.missing.map((s) => s.label).join(', ')}` : ''}`}
+    >
+      <EmployeeDocumentsPanel
+        employeeId={String(emp.id)}
+        documents={documents}
+        configured={configured}
+        experienced={experienced}
+        salaryAccountNotCreated={salaryAccountNotCreated}
+        canManage={canEdit}
+        onChanged={onChanged}
+      />
+    </Card>
   );
 }

@@ -10,7 +10,12 @@
  *   • the portal routes (sections / documents / submit) through
  *     src/app/api/employees/onboarding-portal/_lib/mandatory-docs.ts;
  *   • the HR employee view + My Profile "X of Y required documents" counts;
- *   • the upload API, which accepts the type of every active configured slot.
+ *   • the upload API, which accepts the type of every active configured slot;
+ *   • the upload lists outside the wizard (My Profile → Documents, HR employee
+ *     view → Documents) through EmployeeDocumentsPanel — every active slot is
+ *     rendered with its * / Optional tag, `slotTypeOptions` feeds their
+ *     "Add document" type selector (QA: a document type HR adds in Settings
+ *     must show to the employee wherever they upload documents).
  *
  * Pure module (no Prisma import) — the loaders take a minimal `db` shape so
  * they stay testable and never pull the client into a server bundle.
@@ -111,4 +116,44 @@ export function activeDocumentTypeKeys(configured?: DocumentRequirement[] | null
     if (category && type) keys.add(`${category}/${type}`);
   }
   return keys;
+}
+
+/** One entry of the "Add document" type selector (see slotTypeOptions). */
+export interface DocumentTypeOption {
+  /** `category/type` — identifies the option; the upload API receives both parts. */
+  value: string;
+  label: string;
+  /** Document.category the upload is stored under. */
+  category: string;
+  /** Document.type the upload is stored under. */
+  type: string;
+  /** The configured slot an upload with this option satisfies. */
+  slotKey: string;
+}
+
+/**
+ * Document Requirements — the document types an "Add document" upload control
+ * may offer OUTSIDE the onboarding wizard (My Profile → Documents, HR employee
+ * view → Documents): exactly the ACTIVE configured slots — built-in list when
+ * the tenant has no configuration, the custom rows HR added included, a slot HR
+ * switched off absent. The identity-document slot expands into its own type
+ * selector (Aadhaar / PAN / Passport); Voter ID and every other slot are one
+ * option each. An upload filed under an option satisfies its slot
+ * (documentFillsSlot), so the employee's "X of Y required" count moves with it.
+ */
+export function slotTypeOptions(configured?: DocumentRequirement[] | null): DocumentTypeOption[] {
+  const out: DocumentTypeOption[] = [];
+  const seen = new Set<string>();
+  for (const slot of effectiveDocumentSlots(configured)) {
+    const choices = slot.identityChoice && slot.identityChoice.length
+      ? slot.identityChoice.map((c) => ({ type: c.value, label: `${slot.label} — ${c.label}` }))
+      : [{ type: slot.type, label: slot.label }];
+    for (const choice of choices) {
+      const value = `${slot.category}/${choice.type}`;
+      if (seen.has(value)) continue; // e.g. PAN via the identity selector = the PAN card slot's type
+      seen.add(value);
+      out.push({ value, label: choice.label, category: slot.category, type: choice.type, slotKey: slot.key });
+    }
+  }
+  return out;
 }
