@@ -55,7 +55,7 @@ export async function PATCH(req: NextRequest) {
       // Notify the candidate in their portal messages
       await db.$executeRawUnsafe(
         `INSERT INTO "CandidateMessage" ("id","candidateEmail","senderName","senderRole","body","createdAt","updatedAt")
-         VALUES ($1,$2,'HR Team','hr',$3,$3,NOW(),NOW())`,
+         VALUES ($1,$2,'HR Team','hr',$3,NOW(),NOW())`,
         `msg-correction-${Date.now()}`, pb.candidateEmail,
         `HR has returned your preboarding details for correction: ${note} Please review and update the highlighted sections, then re-submit.`,
       ).catch(() => 0);

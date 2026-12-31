@@ -519,7 +519,7 @@ export async function POST(req: NextRequest) {
     if (communication.sendInApp !== false) {
       await db.$executeRawUnsafe(
         `INSERT INTO "CandidateMessage" ("id","candidateEmail","senderName","senderRole","body","createdAt","updatedAt")
-         VALUES ($1,$2,'HR System','system',$3,$3,NOW(),NOW())`,
+         VALUES ($1,$2,'HR System','system',$3,NOW(),NOW())`,
         `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, candidateEmail, message,
       ).catch(() => 0);
     }

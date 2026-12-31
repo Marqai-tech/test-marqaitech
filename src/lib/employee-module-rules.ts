@@ -516,6 +516,29 @@ export async function nextEmployeeCode(
     const clean = opts.manualId.trim()
     const dup = await db.employee.findUnique({ where: { employeeId: clean } }).catch(() => null)
     if (dup) throw new Error(`Employee code "${clean}" is already in use`)
+    // Pointer catch-up (BUG P-EMP-1): when the caller (e.g. preboarding
+    // Create Employee, which submits the previewed code back) supplies a
+    // manual code that carries this series' prefix + separator + number,
+    // advance lastIssuedNumber so the series never falls behind the codes
+    // actually issued — otherwise the next create previews an already-used
+    // code and dead-ends on the duplicate check.
+    try {
+      const sep = series.separator || '-'
+      if (series.prefix && clean.startsWith(series.prefix)) {
+        const rest = clean.slice(series.prefix.length)
+        const numMatch = rest.match(new RegExp(`^${sep.replace(/[^A-Za-z0-9]/g, (c) => '\\' + c)}(\\d+)$`))
+        if (numMatch && !series.suffix) { // suffixed series have a different tail — skip rather than mis-parse
+          const num = parseInt(numMatch[1], 10)
+          const cur = series.lastIssuedNumber || 0
+          if (Number.isFinite(num) && num > cur) {
+            await db.employeeCodeSeries.updateMany({
+              where: { id: series.id, lastIssuedNumber: cur },
+              data: { lastIssuedNumber: num, lastIssuedCode: clean },
+            }).catch(() => null)
+          }
+        }
+      }
+    } catch { /* non-fatal pointer sync */ }
     return { code: clean, seriesId: series.id, seriesName: series.name }
   }
 

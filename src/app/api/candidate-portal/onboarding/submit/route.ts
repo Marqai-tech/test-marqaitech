@@ -106,7 +106,7 @@ export async function POST(request: Request) {
     // Candidate-facing confirmation message (their portal Messages)
     await db.$executeRawUnsafe(
       `INSERT INTO "CandidateMessage" ("id","candidateEmail","senderName","senderRole","body","createdAt","updatedAt")
-       VALUES ($1,$2,'HR System','hr',$3,$3,NOW(),NOW())`,
+       VALUES ($1,$2,'HR System','hr',$3,NOW(),NOW())`,
       `msg-submit-${Date.now()}`, candidateEmail,
       `Thank you, ${declarationName}! Your preboarding details and declaration have been submitted to HR. HR will review and verify them; you'll be notified if anything needs correction. Your documents continue through their own verification workflow.`,
     ).catch((e: any) => console.warn('[portal submit] message insert failed:', e?.message));

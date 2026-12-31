@@ -312,10 +312,14 @@ export async function resolveBgvForEmployees(
   const [requests, preboardings] = await Promise.all([
     pbIds.length || emails.length
       ? db.$queryRawUnsafe<BgvRequestRow[]>(
+          // NOTE: both $1 and $2 must ALWAYS be referenced in the SQL — an
+          // unused parameter makes Postgres fail with "could not determine
+          // data type of parameter $N" (the .catch then silently swallowed
+          // the error and every employee resolved to pending/none).
           `SELECT "id", "preboardingCandidateId", "candidateEmail", "status", "caseNumber", "updatedAt"
              FROM "BgvRequest"
-            WHERE (${pbIds.length ? `"preboardingCandidateId" = ANY($1::text[])` : 'false'})
-               OR (${emails.length ? `LOWER("candidateEmail") = ANY($2::text[])` : 'false'})
+            WHERE "preboardingCandidateId" = ANY($1::text[])
+               OR LOWER("candidateEmail") = ANY($2::text[])
             ORDER BY "createdAt" DESC`,
           pbIds, emails,
         ).catch(() => [] as BgvRequestRow[])

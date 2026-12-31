@@ -152,6 +152,10 @@ export async function GET(request: NextRequest) {
     const empRows = (await db.$queryRawUnsafe(POPULATION_SQL).catch(() => [])) as EmpRow[];
     const employees = empRows.map(r => ({
       ...r,
+      // POPULATION_SQL aliases the column as "pbcId" — restore the model
+      // property name so resolveBgvForEmployees (which reads
+      // preboardingCandidateId) can join BGV cases by candidate id.
+      preboardingCandidateId: r.pbcId ?? null,
       designation: { title: r.title },
       department: { name: r.dept },
     })) as unknown as Onb2EmployeeRow[];
