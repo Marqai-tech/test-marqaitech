@@ -446,13 +446,15 @@ export interface ProxyFormErrors {
  * complete valid form ALWAYS enables the Add proxy button (the QA's
  * scenario: valid approver, proxy and dates must never leave it grey);
  * every failing rule explains itself instead of silently greying the
- * button. */
+ * button.
+ * BUG_048: the same person in both fields is blocked with the exact QA
+ * message — 'Proxy must be different from approver'. */
 export function validateProxyForm(v: ProxyFormValues): ProxyFormErrors {
   const errors: ProxyFormErrors = {};
   if (!v.approverPerson.trim()) errors.approver = "Approver is required";
   if (!v.proxyPerson.trim()) errors.proxy = "Proxy is required";
   if (v.approverPerson && v.proxyPerson && v.approverPerson === v.proxyPerson) {
-    errors.proxy = "Approver and proxy must be different";
+    errors.proxy = "Proxy must be different from approver";
   }
   if (!v.startDate || !v.endDate) {
     if (!v.startDate) errors.startDate = "Start date is required";

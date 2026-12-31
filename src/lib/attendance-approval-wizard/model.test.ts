@@ -475,10 +475,31 @@ test("BUG_047: a complete valid Add Proxy form always enables the button; every 
   /* every failing rule returns a per-field message */
   assert.equal(validateProxyForm({ approverPerson: "", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) }).approver, "Approver is required");
   assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "", startDate: iso(1), endDate: iso(5) }).proxy, "Proxy is required");
-  assert.equal(validateProxyForm({ approverPerson: "emp-bharath", proxyPerson: "emp-bharath", startDate: iso(1), endDate: iso(5) }).proxy, "Approver and proxy must be different");
+  /* BUG_048 tightened the wording to the exact QA message */
+  assert.equal(validateProxyForm({ approverPerson: "emp-bharath", proxyPerson: "emp-bharath", startDate: iso(1), endDate: iso(5) }).proxy, "Proxy must be different from approver");
   assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "", endDate: "" }).startDate, "Start date is required");
   assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: "", endDate: "" }).endDate, "End date is required");
   assert.equal(validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(5), endDate: iso(1) }).endDate, "End date must be after start date");
+});
+
+test("BUG_048: the same person as approver and proxy is blocked with the QA's exact message", () => {
+  const iso = (offsetDays: number): string => {
+    const dt = new Date();
+    dt.setUTCDate(dt.getUTCDate() + offsetDays);
+    return dt.toISOString().slice(0, 10);
+  };
+
+  /* QA: 'Select Bharath V M in both fields' → show 'Proxy must be
+   * different from approver' under the Proxy picker (the form blocks
+   * the submit; the message is visible while the fields hold the
+   * duplicate selection). */
+  const same = validateProxyForm({ approverPerson: "emp-bharath", proxyPerson: "emp-bharath", startDate: iso(1), endDate: iso(5) });
+  assert.equal(same.proxy, "Proxy must be different from approver");
+  assert.deepEqual(Object.keys(same), ["proxy"]);
+
+  /* different people keep passing */
+  const diff = validateProxyForm({ approverPerson: "emp-rohit", proxyPerson: "emp-priya", startDate: iso(1), endDate: iso(5) });
+  assert.deepEqual(Object.keys(diff), []);
 });
 
 test("validateAll aggregates every step error", () => {
